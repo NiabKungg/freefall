@@ -1583,6 +1583,8 @@ setInterval(async () => {
 
 
 class SettingsHandler(BaseHTTPRequestHandler):
+    last_activity: float = time.monotonic()
+
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # quiet console
 
@@ -1615,6 +1617,7 @@ class SettingsHandler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     def do_GET(self) -> None:
+        SettingsHandler.last_activity = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/", "/index.html"):
             body = HTML_PAGE.encode("utf-8")
@@ -1634,6 +1637,7 @@ class SettingsHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:
+        SettingsHandler.last_activity = time.monotonic()
         if not self._is_local_origin():
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden origin"})
             return
@@ -1702,6 +1706,7 @@ def main() -> None:
                 subprocess.Popen([browser, f"--app={url}", "--window-size=960,780"])
         return
 
+    SettingsHandler.last_activity = time.monotonic()
     if not args.no_browser:
         browser = find_app_browser()
         if browser:
@@ -1717,9 +1722,18 @@ def main() -> None:
 
             def _watch_window() -> None:
                 proc.wait()
-                server.shutdown()
+                # Edge/Brave often hand off `--app` to an existing browser process and
+                # exit immediately (<5s). Keep the local server alive while the open UI
+                # is polling `/api/status` every 3s, and shut down only after 25s idle.
+                while True:
+                    time.sleep(2.0)
+                    if time.monotonic() - SettingsHandler.last_activity >= 25.0:
+                        server.shutdown()
+                        return
 
             threading.Thread(target=_watch_window, daemon=True).start()
+        elif sys.platform == "win32":
+            os.startfile(url)
 
     try:
         server.serve_forever()

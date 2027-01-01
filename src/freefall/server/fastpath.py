@@ -65,6 +65,9 @@ _APP_ALIASES: dict[str, str] = {
     "โน๊ตแพด": "Notepad",
     "brave": "Brave",
     "เบรฟ": "Brave",
+    "เบราว์เซอร์": "Brave",
+    "เบราเซอร์": "Brave",
+    "browser": "Brave",
     "chrome": "Google Chrome",
     "google chrome": "Google Chrome",
     "โครม": "Google Chrome",
@@ -296,23 +299,28 @@ def match_fast_action(
     if _MULTI_STEP_RE.search(clean):
         return None
 
-    # 2. Volume & Mute controls (with optional percentage/step count)
+    # 2. Volume & Mute controls (including "ลดเสียงวิดีโอ", "ลดเสียงวิดีโอลง 50%", "เพิ่มเสียงเพลง 20%", etc.)
     vm = re.match(
-        r"^(เพิ่มเสียง|เร่งเสียง|เสียงดังขึ้น|ลดเสียง|เบาเสียง|เสียงเบาลง|volume\s+up|volume\s+down)"
-        r"(?:\s+(?:ลง|ขึ้น|อีก)?\s*(\d{1,3})\s*(%|เปอร์เซ็นต์|ขั้น|ระดับ)?)?$",
+        r"^(?:เสียงดัง(?:เกินไป|ไป)?\s*)?"
+        r"(เพิ่มเสียง|เร่งเสียง|เสียงดังขึ้น|ปรับเสียงขึ้น|ลดเสียง|เบาเสียง|เสียงเบาลง|ปรับเสียงลง|"
+        r"volume\s+up|volume\s+down|turn\s+(?:up|down)\s+(?:the\s+)?volume)"
+        r"(?:\s*(?:ของ)?(?:วิดีโอ|วีดีโอ|เพลง|คลิป|ยูทูป|youtube|คอม|เครื่อง|ระบบ|video|music))?"
+        r"(?:\s*(?:ลง|ขึ้น|อีก|ประมาณ|สัก|ซัก|ไป|มา|เหลือ|เป็น|by|to))*"
+        r"(?:\s*(\d{1,3})\s*(%|เปอร์เซ็นต์|เปอร์เซนต์|ขั้น|ระดับ|percent)?)?"
+        r"(?:\s*(?:ลง|ขึ้น|อีก|หน่อย))?$",
         low,
     )
     if vm:
         verb = vm.group(1)
-        up = verb.startswith(("เพิ่ม", "เร่ง", "เสียงดัง", "volume up"))
+        up = verb.startswith(("เพิ่ม", "เร่ง", "เสียงดังขึ้น", "ปรับเสียงขึ้น", "volume up", "turn up"))
         key = "volumeup" if up else "volumedown"
         num_s, unit = vm.group(2), vm.group(3)
         if num_s:
             val = int(num_s)
             # Each Windows volume key press is ~2%
-            presses = max(1, min(25, round(val / 2) if (unit in ("%", "เปอร์เซ็นต์") or val >= 10) else val))
+            presses = max(1, min(30, round(val / 2) if (unit in ("%", "เปอร์เซ็นต์", "เปอร์เซนต์", "percent") or val >= 10) else val))
         else:
-            presses = 5  # default ~10%
+            presses = 6  # default ~12%
         label = f"{'เพิ่ม' if up else 'ลด'}เสียง ({presses * 2}%)"
         return FastAction("volume", label, tuple(f"press {key}" for _ in range(presses)))
 

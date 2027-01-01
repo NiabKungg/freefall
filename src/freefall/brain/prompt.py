@@ -482,7 +482,9 @@ def _lazy_app_recipes(
         out.append(
             "App recipe (YouTube / Media): Prefer `open \"https://www.youtube.com/results?search_query=...\"` "
             "or click the search box once, type, and press return. Use `wait 1500` while results load. "
-            "Control playback with keys (`k`/space pause, `l`/`j` seek ±10s, `f` fullscreen, `press volumedown`/`volumeup`)."
+            "VOLUME: NEVER hover or drag YouTube's auto-hiding volume slider (it hides before your next turn!). "
+            "Always adjust volume with `press volumedown` / `press volumeup` (each ±2%, e.g. 10-25 presses) or "
+            "click the video once then press `down`/`up` arrow (±5%). Control playback with `k`/space, `l`/`j`, `f`."
         )
     elif app_low in {"brave", "chrome", "msedge", "edge", "firefox", "arc"}:
         out.append(

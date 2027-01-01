@@ -37,6 +37,18 @@ def test_fastpath_thai_english_commands_and_multistep_guard():
     assert vol is not None and vol.kind == "volume"
     assert vol.lines == ("press volumedown",) * 10
 
+    # Video / music volume phrases ("ลดเสียงวิดีโอลง 50%", "ลดเสียงวิดีโอ", "เปิดเบราว์เซอร์")
+    vol_vid = match_fast_action("ช่วยลดเสียงวิดีโอลง 50% หน่อยครับ")
+    assert vol_vid is not None and vol_vid.kind == "volume"
+    assert vol_vid.lines == ("press volumedown",) * 25
+
+    vol_vid2 = match_fast_action("ลดเสียงวิดีโอ")
+    assert vol_vid2 is not None and vol_vid2.kind == "volume"
+    assert len(vol_vid2.lines) == 6
+
+    br = match_fast_action("ช่วยเปิดเบราว์เซอร์หน่อย")
+    assert br is not None and br.lines == ('open "Brave"',)
+
     # Open apps & Windows settings
     np_act = match_fast_action("เปิด Notepad ที")
     assert np_act is not None and np_act.lines == ('open "Notepad"',)
@@ -148,3 +160,42 @@ def test_paste_and_clipboard_read_parse_and_safety_gate(monkeypatch: pytest.Monk
     assert risky is not None
     verdict = gate.rule_check(risky)
     assert verdict is not None and verdict.action == "confirm" and verdict.force is True
+
+
+def test_show_numbers_reads_element_table_xywh_and_emits_step_k():
+    import asyncio
+    from freefall.config import Config
+    from freefall.elements import ElementTable
+    from freefall.server.fastpath import NumberAction
+    from freefall.server.session import Session
+
+    s = Session(Config(provider="fake:ok", decider="local"))
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(kind, **data):
+        emitted.append((kind, data))
+
+    s.emit = fake_emit
+    s.elements.put(
+        ElementTable(
+            table="t_1",
+            frame_seq=1,
+            width=1920,
+            height=1080,
+            elements={
+                1: {"role": "button", "title": "Play", "x": 100, "y": 200, "w": 60, "h": 40},
+                2: {"role": "password", "title": "Password", "x": 300, "y": 200, "w": 120, "h": 30},
+                3: {"role": "link", "title": "YouTube", "x": 400, "y": 100, "w": 80, "h": 30},
+            },
+            app="brave",
+        )
+    )
+    asyncio.run(s.handle_number_command("โชว์ตัวเลข", NumberAction("show"), user=True))
+    # Password field is skipped; 2 badges emitted with `"k"` (what ink.rs expects)
+    assert len(s.number_badges) == 2
+    assert s.number_badges[1] == (130, 220, "Play")
+    assert s.number_badges[2] == (440, 115, "YouTube")
+    draws = [d for k, d in emitted if k == "ink.draw" and d.get("shape") == "step"]
+    assert len(draws) == 2
+    assert draws[0]["params"] == {"k": 1, "x": 130, "y": 220, "label": ""}
+    assert draws[1]["params"] == {"k": 2, "x": 440, "y": 115, "label": ""}

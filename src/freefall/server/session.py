@@ -2737,7 +2737,9 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet.")
-                await b.raw(list(fast.lines), untasked=False, frame=frame)
+                lines = list(fast.lines)
+                for i in range(0, len(lines), 10):
+                    await b.raw(lines[i : i + 10], untasked=False, frame=frame)
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
             if failed:
                 err = failed[0].extra.get("error") or "action refused"
@@ -2777,6 +2779,8 @@ class Session:
             return self.describe(t)
 
         if num_cmd.action == "show":
+            from ..commands import element_name
+
             table = self.elements.latest if self.elements else None
             rows = list((getattr(table, "elements", None) or {}).values()) if table else []
             badges: dict[int, tuple[int, int, str]] = {}
@@ -2787,15 +2791,18 @@ class Session:
                 role = str(r.get("role") or "").lower()
                 if role in SECURE_ROLES or r.get("enabled") is False:
                     continue
-                rect = r.get("rect")
-                if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+                if all(k in r for k in ("x", "y", "w", "h")):
+                    rx, ry, rw, rh = float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"])
+                else:
+                    rect = r.get("frame") or r.get("rect")
+                    if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+                        continue
+                    rx, ry, rw, rh = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+                if rw < 6 or rh < 6:
                     continue
-                w, h = float(rect[2]), float(rect[3])
-                if w < 6 or h < 6:
-                    continue
-                cx = int(round(float(rect[0]) + w / 2.0))
-                cy = int(round(float(rect[1]) + h / 2.0))
-                name = str(r.get("name") or r.get("title") or role or f"#{idx}").strip()[:40]
+                cx = int(round(rx + rw / 2.0))
+                cy = int(round(ry + rh / 2.0))
+                name = (element_name(r) or str(r.get("name") or role or f"#{idx}")).strip()[:40]
                 badges[idx] = (cx, cy, name)
                 idx += 1
             if not badges:
@@ -2813,7 +2820,7 @@ class Session:
                     shape="step",
                     color="#3b82f6",
                     ttl_ms=30000,
-                    params={"n": num, "x": cx, "y": cy, "label": ""},
+                    params={"k": num, "x": cx, "y": cy, "label": ""},
                 )
             msg = f"🔢 แสดงตัวเลข 1–{len(badges)} (พูด 'คลิกเลข ...' หรือ 'ซ่อนตัวเลข')"
             await self.emit("computer.label.updated", label="Listening", detail=msg)

@@ -15,6 +15,7 @@ from io import BytesIO
 from pathlib import Path
 
 from .. import __version__, draw, instant
+from . import fastpath as _fastpath
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
@@ -586,6 +587,9 @@ class Session:
         self.asked = set()
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        # Active "Show numbers" badge map: badge # -> (x, y, label) + expiry timestamp.
+        self.number_badges: dict[int, tuple[int, int, str]] = {}
+        self.number_badges_until: float = 0.0
         # When a client.state first named another front app (name or bundle
         # id): its ax_focus, and the next ones for FRONT_STALE_S, may still be
         # the focus read in the app before (SessionBrain.client_focus).
@@ -1883,6 +1887,13 @@ class Session:
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
+        # Zero-LLM "Show numbers" / "คลิกเลข N" interactive overlay commands.
+        if routine is None and key is None and provider is None and (mode or self.mode) != "guide":
+            badges_active = bool(self.number_badges and self.clock.now() < self.number_badges_until)
+            num_cmd = _fastpath.match_number_command(text, overlay_active=badges_active)
+            if num_cmd is not None:
+                return await self.handle_number_command(text, num_cmd, mode, decider, user=user)
+
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
@@ -1908,6 +1919,13 @@ class Session:
                     # "type hunter2": the task title holds the value; it is stored as its length.
                     remember_typed(intent.text)
                 return self.start_instant(text, intent, mode, decider, user=user)
+            if (mode or self.mode) != "guide":
+                cur_frame = self.ring.newest()
+                fw = cur_frame.width if cur_frame else 1920
+                fh = cur_frame.height if cur_frame else 1080
+                fast = _fastpath.match_fast_action(text, frame_w=fw, frame_h=fh)
+                if fast is not None:
+                    return self.start_fast_action(text, fast, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)
         previous = self.mode
         self.mode = mode or self.mode
@@ -2693,6 +2711,146 @@ class Session:
         if self.private_capture and not await self.wait_for_frame_meta(frame):
             raise instant.InstantError("No window position yet. Please try again.")
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
+
+    def start_fast_action(self, text, fast, mode=None, decider=None, *, user=False):
+        """Run a Zero-LLM Thai/English fast-path command through the safety gate."""
+        self.mode = mode or self.mode
+        t = self.tasks.add(text, activate=True)
+        if user:
+            self.user_tasks.add(t.id)
+        self.stopped.discard(t.id)
+        self.asked.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_fast_action(t, fast, decider))
+        return self.describe(t)
+
+    async def run_fast_action(self, t, fast, decider=None):
+        """Execute Zero-LLM fast-path command lines cleanly via `Brain.raw`."""
+        b = None
+        try:
+            self._log_task_start(t.id, instant=f"fastpath:{fast.kind}")
+            await self.publish_tasks()
+            await self.emit("computer.label.updated", label="Acting", detail=f"⚡ {fast.label} (0ms LLM)")
+            async with asyncio.timeout(min(30.0, self.cfg.max_seconds)):
+                await self.fresh(allow_held=True)
+                b = self.brain(decider=decider or "local", model=NoModel())
+                frame = self.ring.newest() or await self.ring.wait_first()
+                if frame is None:
+                    raise instant.InstantError("No screen frame yet.")
+                await b.raw(list(fast.lines), untasked=False, frame=frame)
+            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+            if failed:
+                err = failed[0].extra.get("error") or "action refused"
+                self.tasks.note(str(err), t.id)
+                self.stopped.add(t.id)
+                log(f"task {t.id} fastpath stopped: {err}")
+                await self.emit("error", code="instant", message=f"{fast.label}: {err}"[:300])
+            else:
+                self.tasks.note(fast.label, t.id)
+                log(f"task {t.id} fastpath done: {fast.label}")
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except Exception as exc:
+            self.tasks.note(str(exc), t.id)
+            self.stopped.add(t.id)
+            log(f"task {t.id} fastpath error: {exc}")
+            await self.emit("error", code="instant", message=str(exc)[:300])
+        finally:
+            self.tasks.done(t.id)
+            self.current = None
+            await self.publish_tasks(t.id)
+            await self.label("Listening")
+
+    async def handle_number_command(self, text, num_cmd, mode=None, decider=None, *, user=False):
+        """Zero-LLM `"โชว์ตัวเลข"` / `"คลิกเลข N"` / `"ซ่อนตัวเลข"` via `ink.draw`."""
+        from ..elements import SECURE_ROLES
+
+        if num_cmd.action == "hide":
+            self.number_badges.clear()
+            self.number_badges_until = 0.0
+            await self.emit("ink.draw", clear=True)
+            await self.emit("computer.label.updated", label="Listening", detail="ซ่อนป้ายตัวเลขแล้ว")
+            t = self.tasks.add(text, activate=False)
+            self.tasks.done(t.id)
+            await self.publish_tasks(t.id)
+            return self.describe(t)
+
+        if num_cmd.action == "show":
+            table = self.elements.latest if self.elements else None
+            rows = list((getattr(table, "elements", None) or {}).values()) if table else []
+            badges: dict[int, tuple[int, int, str]] = {}
+            idx = 1
+            for r in rows:
+                if idx > _fastpath.MAX_NUMBER_BADGES:
+                    break
+                role = str(r.get("role") or "").lower()
+                if role in SECURE_ROLES or r.get("enabled") is False:
+                    continue
+                rect = r.get("rect")
+                if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+                    continue
+                w, h = float(rect[2]), float(rect[3])
+                if w < 6 or h < 6:
+                    continue
+                cx = int(round(float(rect[0]) + w / 2.0))
+                cy = int(round(float(rect[1]) + h / 2.0))
+                name = str(r.get("name") or r.get("title") or role or f"#{idx}").strip()[:40]
+                badges[idx] = (cx, cy, name)
+                idx += 1
+            if not badges:
+                await self.emit("say", text="ไม่พบปุ่มที่แสดงตัวเลขได้บนหน้าต่างนี้ครับ")
+                t = self.tasks.add(text, activate=False)
+                self.tasks.done(t.id)
+                return self.describe(t)
+            self.number_badges = badges
+            self.number_badges_until = self.clock.now() + 30.0
+            await self.emit("ink.draw", clear=True)
+            for num, (cx, cy, _) in badges.items():
+                await self.emit(
+                    "ink.draw",
+                    id=f"num_{num}",
+                    shape="step",
+                    color="#3b82f6",
+                    ttl_ms=30000,
+                    params={"n": num, "x": cx, "y": cy, "label": ""},
+                )
+            msg = f"🔢 แสดงตัวเลข 1–{len(badges)} (พูด 'คลิกเลข ...' หรือ 'ซ่อนตัวเลข')"
+            await self.emit("computer.label.updated", label="Listening", detail=msg)
+            t = self.tasks.add(text, activate=False)
+            self.tasks.note(msg, t.id)
+            self.tasks.done(t.id)
+            await self.publish_tasks(t.id)
+            return self.describe(t)
+
+        if num_cmd.action == "click" and num_cmd.number is not None:
+            if not self.number_badges or self.clock.now() >= self.number_badges_until:
+                self.number_badges.clear()
+                await self.emit("say", text="ยังไม่ได้เปิดป้ายตัวเลขครับ พูดว่า 'โชว์ตัวเลข' ก่อนได้เลย")
+                t = self.tasks.add(text, activate=False)
+                self.tasks.done(t.id)
+                return self.describe(t)
+            hit = self.number_badges.get(num_cmd.number)
+            if hit is None:
+                await self.emit("say", text=f"ไม่มีหมายเลข {num_cmd.number} ครับ (มี 1–{len(self.number_badges)})")
+                t = self.tasks.add(text, activate=False)
+                self.tasks.done(t.id)
+                return self.describe(t)
+            cx, cy, name = hit
+            self.number_badges.clear()
+            self.number_badges_until = 0.0
+            await self.emit("ink.draw", clear=True)
+            fast = _fastpath.FastAction(
+                "number_click",
+                f"คลิกเลข {num_cmd.number} ({name})",
+                (f"click {cx} {cy} left",),
+            )
+            return self.start_fast_action(text, fast, mode, decider, user=user)
+
+        await self.emit("say", text="ระบุหมายเลข 1–40 ให้ชัดหน่อยครับ เช่น 'คลิกเลข 7'")
+        t = self.tasks.add(text, activate=False)
+        self.tasks.done(t.id)
+        return self.describe(t)
 
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and

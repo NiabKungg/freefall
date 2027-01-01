@@ -1328,10 +1328,119 @@ impl Input for WinInput {
         Ok("win32-open")
     }
 
+    fn paste_text(&mut self, text: &str, mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String> {
+        if mode != Mode::Drive {
+            return Err("bad_command: paste requires Drive mode".into());
+        }
+        set_clipboard_utf16(text)?;
+        std::thread::sleep(Duration::from_millis(20));
+        let paste_events = vec![
+            PlannedEvent::KeyDown { key: "ctrl".into() },
+            PlannedEvent::KeyDown { key: "v".into() },
+            PlannedEvent::KeyUp { key: "v".into() },
+            PlannedEvent::KeyUp { key: "ctrl".into() },
+        ];
+        self.drive(&paste_events, target)?;
+        Ok("win32-paste")
+    }
+
+    fn read_clipboard(&mut self) -> Result<String, String> {
+        get_clipboard_utf16(2000)
+    }
+
     fn check_frame(&mut self, seq: u32, events: &[PlannedEvent]) -> Result<(), String> {
         let dragging = self.held.names().iter().any(|n| n.starts_with("mouse_"));
         self.frame_layouts.check(seq, events, dragging, layout_now)
     }
+}
+
+fn set_clipboard_utf16(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    // Retry opening clipboard briefly in case another app holds it momentarily.
+    let mut opened = false;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("clipboard: could not open Windows clipboard".into());
+    }
+    let res = (|| -> Result<(), String> {
+        unsafe { EmptyClipboard() }.map_err(|e| format!("clipboard: EmptyClipboard failed: {e}"))?;
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
+            .map_err(|e| format!("clipboard: GlobalAlloc failed: {e}"))?;
+        let ptr = unsafe { GlobalLock(hmem) } as *mut u16;
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return Err("clipboard: GlobalLock returned null".into());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        if unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) }.is_err() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return Err("clipboard: SetClipboardData failed".into());
+        }
+        Ok(())
+    })();
+    let _ = unsafe { CloseClipboard() };
+    res
+}
+
+fn get_clipboard_utf16(max_chars: usize) -> Result<String, String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let mut opened = false;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("clipboard: could not open Windows clipboard".into());
+    }
+    let res = (|| -> Result<String, String> {
+        let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) }) else {
+            return Ok(String::new());
+        };
+        if handle.0.is_null() {
+            return Ok(String::new());
+        }
+        let hmem = HGLOBAL(handle.0);
+        let ptr = unsafe { GlobalLock(hmem) } as *const u16;
+        if ptr.is_null() {
+            return Ok(String::new());
+        }
+        let mut len = 0usize;
+        // Cap scan at max_chars * 2 UTF-16 code units to prevent unbounded reads.
+        let cap = max_chars.saturating_mul(2).max(64);
+        while len < cap && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let text = String::from_utf16_lossy(slice);
+        let _ = unsafe { GlobalUnlock(hmem) };
+        Ok(text.chars().take(max_chars).collect())
+    })();
+    let _ = unsafe { CloseClipboard() };
+    res
 }
 
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;

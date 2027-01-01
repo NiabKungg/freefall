@@ -167,6 +167,7 @@ fn client_payloads_fit_the_spec() {
                 after_cmd: Some("c_1".into()),
                 bundle: None,
             }),
+            cursor_element: None,
             frames_held: Some("the window is minimized or on another desktop".into()),
             frames_held_since: Some(3.5),
         },

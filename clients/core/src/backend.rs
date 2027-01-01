@@ -67,6 +67,11 @@ pub trait Accessibility {
     fn foreground_target(&mut self) -> Option<(TargetBinding, String)> {
         None
     }
+    /// Full-screen Drive mode: identify the non-password UI element directly under
+    /// physical screen coordinates `(x, y)` so the brain understands "this button".
+    fn element_at_point(&mut self, _x: f64, _y: f64) -> Option<crate::protocol::CursorElement> {
+        None
+    }
 }
 
 /// What a typed text line's read-back told (`observed.verified`, public #3454).
@@ -130,6 +135,15 @@ pub trait Input {
     /// Full-screen Drive mode: open an application, folder, or https URL directly.
     fn open_app(&mut self, _name: &str) -> Result<&'static str, String> {
         Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+    /// Fast Unicode clipboard paste (`paste "..."`): writes UTF-16 text to OS
+    /// clipboard and triggers Ctrl+V cleanly (respecting safety checks).
+    fn paste_text(&mut self, _text: &str, _mode: Mode, _target: Option<TargetBinding>) -> Result<&'static str, String> {
+        Err("bad_command: this client does not support clipboard paste".into())
+    }
+    /// Read plain Unicode text currently stored in the OS clipboard (up to 2000 chars).
+    fn read_clipboard(&mut self) -> Result<String, String> {
+        Err("bad_command: this client does not support clipboard read".into())
     }
     /// Full-screen Drive mode, before a pointer line planned on frame `seq`
     /// is posted: `Err("stale_target")` when the window or control under one

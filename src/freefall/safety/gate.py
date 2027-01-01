@@ -2735,7 +2735,7 @@ CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
 # keyboard focus inside the target app, like a move: no risk check.
-TEXT_VERBS = {"type", "el_type"}
+TEXT_VERBS = {"type", "el_type", "paste"}
 
 # Fast path (first tier). Pressing an ordinary text field by its element id
 # only moves focus, and one line typed into it by id cannot send, delete or

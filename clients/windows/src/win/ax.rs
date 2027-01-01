@@ -363,4 +363,65 @@ impl Accessibility for WinAx {
         let app_name = if app_name.is_empty() { title } else { app_name };
         Some((TargetBinding { pid, start_time }, app_name))
     }
+
+    fn element_at_point(&mut self, x: f64, y: f64) -> Option<freefall_client_core::protocol::CursorElement> {
+        use windows::Win32::Foundation::POINT;
+        let pt = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        // SAFETY: read-only UIA ElementFromPoint query on current MTA thread.
+        let el = unsafe { self.uia.ElementFromPoint(pt) }.ok()?;
+        let pid = unsafe { el.CurrentProcessId() }.ok()? as u32;
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let exe = probe::image_path(pid).unwrap_or_default();
+        let hwnd = unsafe { el.CurrentNativeWindowHandle() }.ok().map(|h| h.0 as isize).unwrap_or(0);
+        let title = if hwnd != 0 { probe::title(hwnd) } else { String::new() };
+        if privacy::is_password_manager(&exe, &title) {
+            return None;
+        }
+        if unsafe { el.CurrentIsPassword() }.ok().is_some_and(|b| b.as_bool()) {
+            return None;
+        }
+        let ctrl_type = unsafe { el.CurrentControlType() }.map(|c| c.0).unwrap_or(0);
+        let raw_name = unsafe { el.CurrentName() }.map(|s| s.to_string()).unwrap_or_default();
+        let name: String = raw_name.trim().chars().take(120).collect();
+        let rect = unsafe { el.CurrentBoundingRectangle() }.ok()?;
+        let w = (rect.right - rect.left) as f64;
+        let h = (rect.bottom - rect.top) as f64;
+        if name.is_empty() && ctrl_type == 0 {
+            return None;
+        }
+        let role = match ctrl_type {
+            50000 => "button",
+            50002 => "checkbox",
+            50003 => "combobox",
+            50004 => "edit",
+            50005 => "link",
+            50006 => "image",
+            50007 => "listitem",
+            50008 => "list",
+            50009 => "menu",
+            50011 => "menuitem",
+            50013 => "radiobutton",
+            50015 => "slider",
+            50018 => "tab",
+            50019 => "tabitem",
+            50020 => "text",
+            50021 => "toolbar",
+            50023 => "tree",
+            50024 => "treeitem",
+            50026 => "group",
+            50030 => "document",
+            50032 => "window",
+            _ => "control",
+        };
+        Some(freefall_client_core::protocol::CursorElement {
+            role: role.to_string(),
+            name,
+            rect: [rect.left as f64, rect.top as f64, w.max(0.0), h.max(0.0)],
+        })
+    }
 }

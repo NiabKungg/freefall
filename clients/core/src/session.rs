@@ -934,6 +934,29 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        let trimmed = c.line.trim();
+        if trimmed == "clipboard_read" {
+            let target = self.binding();
+            safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["clipboard_read"] }));
+            }
+            let text = self.b.input.read_clipboard()?;
+            return Ok(json!({ "via": "win32-clipboard", "text": text }));
+        }
+        if let Some(paste_body) = parse_paste_line(trimmed) {
+            let target = self.binding();
+            safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["paste"] }));
+            }
+            if c.confirmed != Some(true) && self.types_into_secure() {
+                return Err(privacy::SECURE_FIELD.into());
+            }
+            let via = self.b.input.paste_text(&paste_body, self.cfg.mode, target)?;
+            self.record_action();
+            return Ok(json!({ "via": via }));
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -1389,12 +1412,16 @@ impl<T: Transport> Client<T> {
                 .then(|| self.last_drive_fg.as_ref().map(|(_, name)| name.clone()))
                 .flatten()
         });
+        let cursor_element = (self.cfg.mode == Mode::Drive && self.binding().is_none())
+            .then(|| self.b.ax.element_at_point(pointer.x, pointer.y))
+            .flatten();
         let state = ClientState {
             held,
             frontmost_app,
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),
+            cursor_element,
             frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
             frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };
@@ -1444,6 +1471,19 @@ impl<T: Transport> Client<T> {
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+    }
+}
+
+fn parse_paste_line(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("paste ")?.trim();
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        serde_json::from_str::<String>(rest).ok().or_else(|| {
+            Some(rest[1..rest.len() - 1].replace("\\n", "\n").replace("\\\"", "\""))
+        })
+    } else if !rest.is_empty() {
+        Some(rest.to_string())
+    } else {
+        None
     }
 }
 

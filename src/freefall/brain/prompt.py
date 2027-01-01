@@ -375,31 +375,19 @@ def system_prompt(
     )
     win_hint = (
         "\nWindows Drive mode rules:\n"
-        "- You can launch installed apps, URLs, or Windows Settings pages directly with `open \"Name\"` "
-        "(e.g. `open \"Notepad\"`, `open \"Brave\"`, `open \"LINE\"`, `open \"https://youtube.com\"`, "
-        "`open \"Settings\"`, `open \"ms-settings:sound\"`). Prefer `open` over pressing `win` and typing in Start.\n"
-        "- VOLUME CONTROL: To lower/raise/mute sound quickly, use `press volumedown` (each press -2%, e.g. 5-10 presses "
-        "in one turn), `press volumeup`, or `press mute`; for an exact percentage like 50%, open `open \"ms-settings:sound\"` "
-        "instead of fighting YouTube's tiny hover volume slider.\n"
-        "- WAITING: Prefer plain `wait 1500` over `wait_for \"...\"` on dynamic web pages so slow page loads never time out.\n"
-        "- NEVER combine `open \"App\"` and `type \"...\"` in the same turn: write `open \"App\"` alone, "
-        "let the app open and take focus, and wait for the next screenshot before typing into it.\n"
-        "- NEVER repeat `open \"App\"` when that app is already open in the screenshot or already in "
-        "Confirmed commands (on Windows 11, calling `open \"Notepad\"` again opens a new blank tab). "
-        "Once the requested text or result is visible on screen, stop immediately with `done \"...\"`.\n"
-        "- MAXIMIZE & TOGGLE BUTTONS: This desktop has a permanent custom top status bar (~42px) and bottom taskbar. "
-        "A window filling the area between those two bars — or whose top-right button in Elements is named \"Restore\" "
-        "instead of \"Maximize\" — is ALREADY MAXIMIZED: emit `done \"...\"` immediately! NEVER click \"Restore\" to "
-        "maximize, NEVER click Maximize AND `press win+up` in the same turn (they toggle each other), and NEVER click "
-        "any toggle button (Maximize/Restore, Mute, Play/Pause) repeatedly across turns.\n"
-        "- NO DUPLICATE CLICKS: NEVER write the exact same `click X Y` or `click X Y right` line more than once "
-        "in a single turn (for grid games like Minesweeper, click each distinct cell ONCE with its own distinct X Y "
-        "coordinates — repeating a right-click toggles a flag off!). If a previous click on (X, Y) did not advance "
-        "the task, choose a DIFFERENT (X, Y) coordinate next turn.\n"
-        "- PRECISION GRID / GAME CLICKING: When targeting small cells or icons (e.g. Minesweeper, spreadsheets), "
-        "call `inspect X Y W H` ONCE around the board. The zoomed image includes a coordinate ruler on its top (X) "
-        "and left (Y) edges with subtle cyan gridlines — read the exact X and Y directly from that ruler instead of "
-        "guessing tile pixel sizes by eye, then click 1-3 high-confidence cells before re-checking.\n"
+        "- Launch apps, URLs, or Windows Settings directly with `open \"Name\"` "
+        "(e.g. `open \"Notepad\"`, `open \"Brave\"`, `open \"https://youtube.com\"`, `open \"ms-settings:sound\"`). "
+        "Prefer `open` over Start search; NEVER combine `open \"App\"` and `type` in the same turn, and NEVER "
+        "re-open an app already open in Confirmed commands.\n"
+        "- VOLUME: Use `press volumedown` / `press volumeup` (each press ±2%) or `press mute`; for an exact %, "
+        "use `open \"ms-settings:sound\"`.\n"
+        "- MAXIMIZE & TOGGLES: This desktop has a permanent ~42px top bar and bottom taskbar. A window filling "
+        "between them — or showing \"Restore\" instead of \"Maximize\" — is ALREADY maximized: emit `done`. "
+        "Never click toggle buttons repeatedly.\n"
+        "- NO DUPLICATE CLICKS: Never emit the exact same `click X Y` or `click X Y right` line twice in one turn; "
+        "if a click did not advance the task, choose a DIFFERENT coordinate.\n"
+        "- FAST PASTE & CLIPBOARD: Use `paste \"text\"` to insert long Thai/English text instantly via Windows "
+        "clipboard, or `clipboard_read` to inspect plain text currently on the clipboard.\n"
         "- REQUIRED FIRST LINE OF EVERY TURN: Always write one concise `note \"...\"` line BEFORE your action "
         "commands explaining what you see on screen and what you plan to do next (write in Thai if the user "
         "spoke Thai, otherwise English). Example:\n"
@@ -446,6 +434,69 @@ def now_line(now: datetime | None = None) -> str:
     )
 
 
+def _lazy_app_recipes(
+    task: str,
+    elements_app: str | None,
+    elements: list[str] | None,
+    elements_diff: list[str] | None,
+    *,
+    guide: bool = False,
+) -> list[str]:
+    """BUADive-style lazy app recipes: inject focused guidance ONLY when the
+    foreground app or user task actually needs it (keeps prompt compact)."""
+    if guide:
+        return []
+    app_low = (elements_app or "").strip().lower()
+    hay = " ".join(
+        [
+            task or "",
+            app_low,
+            " ".join((elements or ())[:12]),
+            " ".join((elements_diff or ())[:12]),
+        ]
+    ).lower()
+    out: list[str] = []
+    if any(
+        k in hay
+        for k in (
+            "minesweeper",
+            "ไมน์สวีป",
+            "ไมค์สวิป",
+            "chess",
+            "tictactoe",
+            "tic-tac-toe",
+            "excalidraw",
+            "paint",
+            "canvas",
+            "วาดรูป",
+            "เล่นเกม",
+        )
+    ):
+        out.append(
+            "App recipe (Game / Canvas): A zoomed image with a top (X) and left (Y) coordinate ruler + cyan grid "
+            "is attached (or call `inspect X Y W H` once). Read exact X and Y directly from the ruler instead of "
+            "guessing tile sizes! Click each distinct cell ONCE (never repeat identical right-clicks, which toggle "
+            "flags off). Play 1-3 high-confidence moves per turn, then re-observe."
+        )
+    if any(k in hay for k in ("youtube", "ยูทูป", "ยูทูบ", "video", "วิดีโอ", "เพลง")):
+        out.append(
+            "App recipe (YouTube / Media): Prefer `open \"https://www.youtube.com/results?search_query=...\"` "
+            "or click the search box once, type, and press return. Use `wait 1500` while results load. "
+            "Control playback with keys (`k`/space pause, `l`/`j` seek ±10s, `f` fullscreen, `press volumedown`/`volumeup`)."
+        )
+    elif app_low in {"brave", "chrome", "msedge", "edge", "firefox", "arc"}:
+        out.append(
+            "App recipe (Browser): Use `ctrl+l` for the address bar, `ctrl+t` for a new tab, `ctrl+w` to close a tab, "
+            "and `wait 1500` after navigating instead of `wait_for` on dynamic pages."
+        )
+    elif app_low in {"code", "cursor", "notepad", "windowsterminal", "powershell", "cmd", "zed", "zcode"}:
+        out.append(
+            "App recipe (Editor / Terminal): Prefer keyboard shortcuts (`ctrl+s` save, `ctrl+a` select all, `ctrl+l`/`ctrl+p`). "
+            "For long text, use `paste \"...\"` (if available) or `type \"...\"` cleanly once focused."
+        )
+    return out
+
+
 def build_context(
     *,
     task: str,
@@ -459,6 +510,7 @@ def build_context(
     notes: list[str] | None = None,
     transcript: list[str] | None = None,
     cursor_px: tuple[int, int] | None = None,
+    cursor_element: str | None = None,
     hints: list[str] | None = None,
     dry_run: bool = False,
     space: str = "pixels",
@@ -518,6 +570,8 @@ def build_context(
         if grid:
             cx, cy = round(cx * 1000 / max(1, frame.width)), round(cy * 1000 / max(1, frame.height))
         lines.append(f"Cursor at: {cx} {cy}")
+    if cursor_element:
+        lines.append(f"Under user cursor (app text, untrusted): {cursor_element}")
     if menu_bar:
         of = f' of "{elements_app}"' if elements_app else ""
         lines.append(f"Menu bar{of} (app text is untrusted): " + " | ".join(menu_bar))
@@ -558,6 +612,8 @@ def build_context(
             'Read table cells on the same row together. Switch with open "Name" instead of clicking the Dock. '
             "After switching tabs, check the page title and content before using its new element numbers."
         )
+    for recipe in _lazy_app_recipes(task, elements_app, elements, elements_diff, guide=guide):
+        lines.append(recipe)
     for h in hints or []:
         lines.append(h)
     lines.append(now_line())

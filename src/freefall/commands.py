@@ -54,6 +54,7 @@ VERBS = {
     "drag",
     "scroll",
     "type",
+    "paste",
     "press",
     "hold",
     "release",
@@ -69,6 +70,8 @@ VERBS = {
     "focus",
     "menu",
     "open",
+    "paste",
+    "clipboard_read",
     "ink",
     "copy",
 } | INK_VERBS
@@ -100,6 +103,7 @@ MUTATING = {
     "double",
     "drag",
     "type",
+    "paste",
     "press",
     "hold",
     "scroll",
@@ -129,7 +133,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "wait_for", "wait_gone", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "menu"}
+STRING_VERBS = {"type", "paste", "say", "done", "note", "point", "open", "menu"}
 MAX_WAIT_MS = 10_000
 MAX_SEMANTIC_WAIT_MS = 5_000
 MAX_WAIT_TEXT_CHARS = 120
@@ -752,6 +756,11 @@ def _parse_cut(
             return bad('point X Y takes an optional quoted label: point X Y "label"')
         return Command("point_at", {"x": xy[0], "y": xy[1], "label": label}, raw, index)
 
+    if verb == "clipboard_read":
+        if rest:
+            return bad("clipboard_read takes no arguments")
+        return Command("clipboard_read", {}, raw, index)
+
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
 
@@ -774,13 +783,13 @@ def _parse_cut(
             # return`) used to be typed as part of the text, quotes and all,
             # and the Return never ran. `type` and `open` take nothing after
             # their text; the others only refuse a command word there.
-            if verb in {"type", "open", "menu"} or _trailing_command(tail.split()):
+            if verb in {"type", "paste", "open", "menu"} or _trailing_command(tail.split()):
                 return bad(f"{verb} takes one quoted text and nothing after it: send one command per line")
         text = _unquote(rest)
-        if verb in {"type"} and not text:
-            return bad("type needs text")
-        if verb == "type" and len(text) > MAX_TYPE_CHARS:
-            return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+        if verb in {"type", "paste"} and not text:
+            return bad(f"{verb} needs text")
+        if verb in {"type", "paste"} and len(text) > MAX_TYPE_CHARS:
+            return bad(f"{verb} text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         if verb == "menu":
@@ -798,7 +807,7 @@ def _parse_cut(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
-        if verb == "type":
+        if verb in {"type", "paste"}:
             remember_typed(text)  # written down only as its length (typed_text.py)
         return Command(verb, {"text": text}, raw, index)
 

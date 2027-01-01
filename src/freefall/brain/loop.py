@@ -3141,6 +3141,7 @@ class Brain:
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
+        self._obs_prev_sig: tuple[str | None, frozenset[str], int] | None = None
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
         # The same pointer action written again and again in one reply: the
         # line, copies run since the screen last changed, the ring's change
@@ -9177,6 +9178,105 @@ class Brain:
             return None
         return f"Whole text of the rows in inspect {box} (app text, untrusted): " + "; ".join(out)
 
+    @staticmethod
+    def _is_clock_like_text(text: str) -> bool:
+        """BUADive settle.rs filter: ignore ticking clocks, media timestamps, and
+        pure game timer counters (e.g. '12:34', '04:19 / 12:00', '003')."""
+        t = (text or "").strip()
+        if not t or len(t) > 24:
+            return False
+        if t.isdigit() and len(t) <= 4:
+            return True
+        cleaned = t.lower().replace("am", "").replace("pm", "").replace("/", " ").replace("-", " ")
+        parts = cleaned.split()
+        if not parts:
+            return False
+        saw_colon = False
+        for part in parts:
+            if ":" not in part:
+                return False
+            saw_colon = True
+            segs = part.split(":")
+            if not (2 <= len(segs) <= 3):
+                return False
+            if any(not s or len(s) > 2 or not s.isdigit() for s in segs):
+                return False
+        return saw_colon
+
+    def _ui_label_signature(self, table) -> frozenset[str]:
+        if table is None or not isinstance(getattr(table, "elements", None), dict):
+            return frozenset()
+        labels: set[str] = set()
+        for row in table.elements.values():
+            name = str(row.get("name") or row.get("title") or "").strip()
+            if not name or self._is_clock_like_text(name):
+                continue
+            role = str(row.get("role") or "").strip().lower()
+            labels.add(f"{role}:{name[:48]}" if role else name[:48])
+            if len(labels) >= 80:
+                break
+        return frozenset(labels)
+
+    def _is_game_or_canvas_task(self, table) -> bool:
+        hay = " ".join(
+            [
+                self.task or "",
+                str(getattr(table, "app", "") or ""),
+                " ".join(
+                    str(r.get("name") or "")
+                    for r in list((getattr(table, "elements", None) or {}).values())[:10]
+                ),
+            ]
+        ).lower()
+        return any(
+            k in hay
+            for k in (
+                "minesweeper",
+                "ไมน์สวีป",
+                "ไมค์สวิป",
+                "chess",
+                "tictactoe",
+                "tic-tac-toe",
+                "excalidraw",
+                "mspaint",
+                "canvas",
+            )
+        )
+
+    def _maybe_auto_crop_game(self, frame: Frame, turn: int, table) -> None:
+        """On Turn 1 of a game/canvas task on a desktop-sized screenshot, attach a
+        high-res LANCZOS central board crop WITH exact X/Y coordinate ruler so the
+        model can act immediately without wasting 2-3 turns guessing `inspect`."""
+        if (
+            turn != 1
+            or self.cfg.guide
+            or self.cfg.dry_run
+            or self.extra_images
+            or frame.width < 1000
+            or frame.height < 600
+            or not self._is_game_or_canvas_task(table)
+        ):
+            return
+        from io import BytesIO
+        from PIL import Image
+
+        left = int(frame.width * 0.25)
+        top = int(frame.height * 0.18)
+        right = int(frame.width * 0.78)
+        bottom = int(frame.height * 0.90)
+        box = (left, top, right, bottom)
+        try:
+            img = Image.open(BytesIO(frame.jpeg))
+            crop, label = self._annotate_inspect_crop(img.crop(box), box, frame)
+            buf = BytesIO()
+            crop.save(buf, "JPEG", quality=90)
+            self._inspect_source = frame
+            self.extra_images.append(
+                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=label)
+            )
+        except Exception:
+            return
+
     def _annotate_inspect_crop(
         self,
         crop,
@@ -9572,6 +9672,7 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
+        self._maybe_auto_crop_game(frame, turn, table)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
@@ -9617,6 +9718,55 @@ class Brain:
         else:
             self._clear_ax_anchor()
         live_hints = self.state_hints()
+        # Adaptive Action Observation Diff (filtering out ticking clocks/timers).
+        cur_app = (table.app if table else None) or self.frontmost_app()
+        cur_labels = self._ui_label_signature(table)
+        cur_changes = int(getattr(self.ring, "changes", 0) or 0)
+        if (
+            turn > 1
+            and self._obs_prev_sig is not None
+            and self._prev_actions
+            and not self.cfg.dry_run
+            and not self.cfg.guide
+        ):
+            prev_app, prev_labels, prev_changes = self._obs_prev_sig
+            if cur_app and prev_app and cur_app != prev_app:
+                live_hints.append(
+                    f"Observation after last turn: foreground app switched from '{prev_app}' to '{cur_app}'."
+                )
+            else:
+                added = sorted(cur_labels - prev_labels)[:4]
+                removed = sorted(prev_labels - cur_labels)[:4]
+                if added or removed:
+                    bits = []
+                    if added:
+                        bits.append("+" + ", ".join(added))
+                    if removed:
+                        bits.append("-" + ", ".join(removed))
+                    live_hints.append("Observation after last turn: UI controls changed (" + " | ".join(bits) + ").")
+                elif cur_changes == prev_changes:
+                    live_hints.append(
+                        "Observation after last turn: NO visual or UI change detected after your actions — "
+                        "your previous click may have missed or hit an inactive area. Try a different coordinate or action."
+                    )
+        self._obs_prev_sig = (cur_app, cur_labels, cur_changes)
+        state_dict = getattr(getattr(self.executor, "s", None), "state", None)
+        cursor_el_raw = state_dict.get("cursor_element") if isinstance(state_dict, dict) else None
+        cursor_element_str: str | None = None
+        if isinstance(cursor_el_raw, dict):
+            ce_name = str(cursor_el_raw.get("name") or "").strip()
+            ce_role = str(cursor_el_raw.get("role") or "").strip()
+            if ce_name or ce_role:
+                ce_rect = cursor_el_raw.get("rect")
+                at = ""
+                if isinstance(ce_rect, (list, tuple)) and len(ce_rect) == 4:
+                    cx = int(round(ce_rect[0] + ce_rect[2] / 2))
+                    cy = int(round(ce_rect[1] + ce_rect[3] / 2))
+                    if self.space == "norm1000" and frame.width > 0 and frame.height > 0:
+                        cx = round(cx * 1000 / frame.width)
+                        cy = round(cy * 1000 / frame.height)
+                    at = f" @{cx},{cy}"
+                cursor_element_str = f'{ce_role or "control"} "{ce_name[:120]}"{at}'.strip()
         field_app = ""
         editor_edit = False
         if (
@@ -9652,6 +9802,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
+            cursor_element=cursor_element_str,
             hints=[*self.hints, *live_hints],
             dry_run=self.cfg.dry_run,
             space=self.space,

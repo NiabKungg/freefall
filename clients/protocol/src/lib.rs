@@ -285,6 +285,13 @@ pub struct Point {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CursorElement {
+    pub role: String,
+    pub name: String,
+    pub rect: [f64; 4],
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null: never another app's name.
@@ -296,6 +303,9 @@ pub struct ClientState {
     /// a value, never another app's. Absent: nothing focused, or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<brain::AxFocus>,
+    /// UI control directly underneath the user's physical mouse cursor (Drive mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_element: Option<CursorElement>,
     /// While the client sends no frames because the Private-mode target has
     /// no window on screen (minimized, on another desktop): the reason, and
     /// since when (session clock). Absent once frames flow again; every

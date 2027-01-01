@@ -590,8 +590,13 @@ class WireSink(Executor):
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
         observed = reply.get("observed")
-        # The clipboard text after the agent's own copy chord: never left in `observed`.
+        # The clipboard text after the agent's own copy chord or explicit clipboard_read: never left in `observed`.
         copied = take_copied_text(cmd.verb, observed)
+        if copied is None and cmd.verb == "clipboard_read" and isinstance(observed, dict):
+            raw_clip = observed.get("text")
+            if isinstance(raw_clip, str):
+                copied = raw_clip[:2000]
+                observed.pop("text", None)
         unconfirmed = isinstance(observed, dict) and observed.get("confirm") == "unconfirmed"
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t, unconfirmed=unconfirmed)
         result.copied_text = copied

@@ -1,4 +1,6 @@
 .venv/
+.venv-stt/
+logs/
 __pycache__/
 *.pyc
 .env

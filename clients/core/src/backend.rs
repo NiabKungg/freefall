@@ -61,6 +61,12 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Full-screen Drive mode: identify the currently focused non-password-manager
+    /// foreground app `(TargetBinding, app_name)` so UIA elements and frontmost app
+    /// state can be reported to the brain. Default: `None`.
+    fn foreground_target(&mut self) -> Option<(TargetBinding, String)> {
+        None
+    }
 }
 
 /// What a typed text line's read-back told (`observed.verified`, public #3454).
@@ -116,6 +122,15 @@ pub trait Input {
     /// windows and controls on screen now; it may forget frames before
     /// `oldest_kept`, which the session no longer maps.
     fn frame_sent(&mut self, _seq: u32, _oldest_kept: u32) {}
+    /// Full-screen Drive mode: whether the currently focused desktop control
+    /// is a password / secure field. Defaults to `false` for fakes.
+    fn is_foreground_password(&mut self) -> bool {
+        false
+    }
+    /// Full-screen Drive mode: open an application, folder, or https URL directly.
+    fn open_app(&mut self, _name: &str) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Full-screen Drive mode, before a pointer line planned on frame `seq`
     /// is posted: `Err("stale_target")` when the window or control under one
     /// of its points is not the one that was there when `seq` went out, or

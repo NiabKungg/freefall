@@ -1,16 +1,47 @@
-"""Google Gemini `streamGenerateContent` (SSE) over httpx."""
+"""Google Gemini `streamGenerateContent` (SSE) over httpx with Free-Tier Auto-Fallback."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
+import os
 import re
+import sys
+import threading
+import time
 from io import BytesIO
-from typing import Any, AsyncIterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Mapping, Sequence
+
+import httpx
 
 from .planner_tools import commands, has_planner_tools
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+
+# Ordered Free-Tier fallback chain (distinct quota buckets, smartest -> lightest).
+# Excluded: aliases pointing to duplicate modelVersions and paid/404 models.
+GEMINI_FREE_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+)
+
+GEMINI_AUTO_ALIASES = frozenset({"auto", "free", "free-auto"})
+DEFAULT_FIRST_TOKEN_TIMEOUT_S = 15.0
+COOLDOWN_429_S = 300.0
+COOLDOWN_503_S = 90.0
+COOLDOWN_TIMEOUT_S = 60.0
+STATUS_PATH = Path.home() / ".config" / "freefall" / "gemini_status.json"
 
 # Error text shown to the user is cut here (after scrubbing, never before).
 ERROR_TEXT_LIMIT = 400
@@ -18,6 +49,248 @@ ERROR_TEXT_LIMIT = 400
 # one. The thinking setting is the only model-specific field we send, so this
 # one is treated as a thinking rejection too.
 _GENERIC_INVALID_ARGUMENT = "request contains an invalid argument"
+
+
+def gemini_fallback_chain(model: str) -> list[str]:
+    """Return the ordered list of Gemini models to try starting from `model`.
+
+    - `"auto"` / `"free"` starts at `#1 gemini-3.8-flash` through `#10 gemma-4-26b-a4b-it`.
+    - Any model in `GEMINI_FREE_FALLBACK_MODELS` starts at that model and cascades
+      down through all remaining lower-ranked models.
+    - Any other explicit model runs alone without unexpected fallback.
+    """
+    clean = (model or "auto").strip().removeprefix("models/")
+    if clean.lower() in GEMINI_AUTO_ALIASES:
+        return list(GEMINI_FREE_FALLBACK_MODELS)
+    if clean in GEMINI_FREE_FALLBACK_MODELS:
+        idx = GEMINI_FREE_FALLBACK_MODELS.index(clean)
+        return list(GEMINI_FREE_FALLBACK_MODELS[idx:])
+    return [clean]
+
+
+def _classify_fallback_error(exc: Exception, timeout_s: float) -> tuple[str, str, float] | None:
+    """Return `(state_code, human_reason, cooldown_s)` if `exc` should trigger
+    automatic fallback to the next model in the chain, else `None`."""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return ("cooldown_timeout", f"Timeout > {timeout_s:g}s", COOLDOWN_TIMEOUT_S)
+    if isinstance(exc, ProviderError):
+        status = getattr(exc, "status", None)
+        text = str(exc)
+        low = text.lower()
+        retry_after = getattr(exc, "retry_after", None) or 0.0
+        if status == 429 or "http 429" in low or "resource_exhausted" in low or "quota" in low:
+            return ("cooldown_429", "HTTP 429 (โควตาเต็ม)", max(float(retry_after), COOLDOWN_429_S))
+        if (
+            status == 503
+            or "http 503" in low
+            or "unavailable" in low
+            or "high demand" in low
+            or "overloaded" in low
+        ):
+            return ("cooldown_503", "HTTP 503 (เซิร์ฟเวอร์แน่น)", max(float(retry_after), COOLDOWN_503_S))
+    return None
+
+
+class _GeminiFallbackTracker:
+    """Shared in-process cooldown & active-model tracker persisted to
+    `~/.config/freefall/gemini_status.json` for Settings UI live display."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.configured_model: str = "auto"
+        self.active_model: str = GEMINI_FREE_FALLBACK_MODELS[0]
+        self.cooldowns: dict[str, dict[str, Any]] = {}
+        self.events: list[dict[str, Any]] = []
+
+    def reset(self, *, persist: bool = False, status_path: Path = STATUS_PATH) -> None:
+        with self._lock:
+            self.cooldowns.clear()
+            self.events.clear()
+            self.active_model = GEMINI_FREE_FALLBACK_MODELS[0]
+            if persist:
+                self._write_locked(status_path)
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [m for m, info in self.cooldowns.items() if info.get("cooldown_until", 0.0) <= now]
+        for m in expired:
+            self.cooldowns.pop(m, None)
+
+    def ordered_candidates(self, chain: Sequence[str], now: float | None = None) -> list[str]:
+        """Non-cooldown models in chain order first, then cooled-down models by
+        soonest expiry as a last-resort pass if all models are on cooldown."""
+        t = time.time() if now is None else now
+        with self._lock:
+            self._prune_locked(t)
+            ready = [m for m in chain if m not in self.cooldowns]
+            cooled = sorted(
+                (m for m in chain if m in self.cooldowns),
+                key=lambda m: self.cooldowns[m].get("cooldown_until", 0.0),
+            )
+            return ready + cooled
+
+    def mark_failed(
+        self,
+        model: str,
+        state: str,
+        reason: str,
+        cooldown_s: float,
+        *,
+        next_model: str | None = None,
+        configured: str = "auto",
+        persist: bool = False,
+        status_path: Path = STATUS_PATH,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            self.configured_model = configured
+            self.cooldowns[model] = {
+                "state": state,
+                "reason": reason,
+                "cooldown_until": now + cooldown_s,
+                "failed_at": now,
+            }
+            if next_model:
+                self.active_model = next_model
+                self.events.insert(
+                    0,
+                    {
+                        "ts": now,
+                        "from": model,
+                        "to": next_model,
+                        "reason": reason,
+                    },
+                )
+                del self.events[12:]
+            if persist:
+                self._write_locked(status_path)
+
+    def mark_active(
+        self,
+        model: str,
+        *,
+        configured: str = "auto",
+        persist: bool = False,
+        status_path: Path = STATUS_PATH,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            self.configured_model = configured
+            self.active_model = model
+            self.cooldowns.pop(model, None)
+            if persist:
+                self._write_locked(status_path)
+
+    def snapshot(self, configured: str | None = None) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            cfg_model = configured or self.configured_model or "auto"
+            chain = gemini_fallback_chain(cfg_model)
+            primary = chain[0] if chain else self.active_model
+            active = self.active_model if self.active_model in GEMINI_FREE_FALLBACK_MODELS else primary
+            active_rank = (
+                GEMINI_FREE_FALLBACK_MODELS.index(active) + 1 if active in GEMINI_FREE_FALLBACK_MODELS else 1
+            )
+            models_out = []
+            for idx, m in enumerate(GEMINI_FREE_FALLBACK_MODELS, start=1):
+                cd = self.cooldowns.get(m)
+                if m == active:
+                    state = "active"
+                    reason = "กำลังใช้งาน"
+                    cd_until = 0.0
+                elif cd:
+                    state = cd["state"]
+                    reason = cd["reason"]
+                    cd_until = cd["cooldown_until"]
+                else:
+                    state = "ready"
+                    reason = "พร้อมสำรอง"
+                    cd_until = 0.0
+                models_out.append(
+                    {
+                        "id": m,
+                        "rank": idx,
+                        "state": state,
+                        "reason": reason,
+                        "cooldown_until": cd_until,
+                        "in_chain": m in chain,
+                    }
+                )
+            return {
+                "updated_at": now,
+                "configured_model": cfg_model,
+                "primary_model": primary,
+                "active_model": active,
+                "active_rank": active_rank,
+                "total_models": len(GEMINI_FREE_FALLBACK_MODELS),
+                "fallback_active": active != primary,
+                "models": models_out,
+                "events": list(self.events),
+            }
+
+    def _write_locked(self, status_path: Path) -> None:
+        try:
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            data = self._snapshot_unlocked()
+            tmp = status_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(status_path)
+        except OSError:
+            pass
+
+    def _snapshot_unlocked(self) -> dict[str, Any]:
+        now = time.time()
+        self._prune_locked(now)
+        cfg_model = self.configured_model or "auto"
+        chain = gemini_fallback_chain(cfg_model)
+        primary = chain[0] if chain else self.active_model
+        active = self.active_model if self.active_model in GEMINI_FREE_FALLBACK_MODELS else primary
+        active_rank = GEMINI_FREE_FALLBACK_MODELS.index(active) + 1 if active in GEMINI_FREE_FALLBACK_MODELS else 1
+        models_out = []
+        for idx, m in enumerate(GEMINI_FREE_FALLBACK_MODELS, start=1):
+            cd = self.cooldowns.get(m)
+            if m == active:
+                state, reason, cd_until = "active", "กำลังใช้งาน", 0.0
+            elif cd:
+                state, reason, cd_until = cd["state"], cd["reason"], cd["cooldown_until"]
+            else:
+                state, reason, cd_until = "ready", "พร้อมสำรอง", 0.0
+            models_out.append(
+                {
+                    "id": m,
+                    "rank": idx,
+                    "state": state,
+                    "reason": reason,
+                    "cooldown_until": cd_until,
+                    "in_chain": m in chain,
+                }
+            )
+        return {
+            "updated_at": now,
+            "configured_model": cfg_model,
+            "primary_model": primary,
+            "active_model": active,
+            "active_rank": active_rank,
+            "total_models": len(GEMINI_FREE_FALLBACK_MODELS),
+            "fallback_active": active != primary,
+            "models": models_out,
+            "events": list(self.events),
+        }
+
+
+_FALLBACK_TRACKER = _GeminiFallbackTracker()
+
+
+def reset_gemini_fallback_state(*, persist: bool = False) -> None:
+    """Clear all Gemini cooldowns and fallback events."""
+    _FALLBACK_TRACKER.reset(persist=persist)
+
+
+def get_gemini_fallback_status(configured: str | None = None) -> dict[str, Any]:
+    """Return the current Gemini fallback ladder snapshot."""
+    return _FALLBACK_TRACKER.snapshot(configured=configured)
 
 
 def _model_version(model: str) -> tuple[int, int]:
@@ -190,6 +463,15 @@ def build_payload(
             contents.append({"role": "user", "parts": []})
         parts = [_inline_image(f, model) for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
+    # Gemma models on v1beta may reject `systemInstruction`; fold system prompt into the first user turn.
+    is_gemma = model.strip().lower().startswith("gemma-")
+    if system and is_gemma:
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": system}]})
+        elif contents[0]["role"] == "user":
+            contents[0]["parts"] = [{"text": system + "\n\n"}] + contents[0]["parts"]
+        else:
+            contents.insert(0, {"role": "user", "parts": [{"text": system}]})
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking)}
     # No model given (older callers): keep the old payload.
     if not model or supports_temperature(model):
@@ -197,7 +479,7 @@ def build_payload(
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
     payload: dict = {"contents": contents, "generationConfig": gen}
-    if system:
+    if system and not is_gemma:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     return payload
 
@@ -211,6 +493,18 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
     return payload["generationConfig"].pop("thinkingConfig", None) is not None
 
 
+def _env_timeout_s() -> float:
+    raw = (os.environ.get("FREEFALL_GEMINI_TIMEOUT_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_FIRST_TOKEN_TIMEOUT_S
+
+
 class GeminiProvider:
     planner_tools = True
     supports_images = True
@@ -219,29 +513,92 @@ class GeminiProvider:
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
-        self.model = model.removeprefix("models/")
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        thinking: dict | None | str = "auto",
+        *,
+        auto_fallback: bool = True,
+        first_token_timeout_s: float | None = None,
+        persist_status: bool = False,
+        status_path: Path = STATUS_PATH,
+        on_model_switch: Callable[[str, str, str], None] | None = None,
+    ):
+        clean = (model or "auto").strip().removeprefix("models/")
+        self.configured_model = clean
+        env_fb = os.environ.get("FREEFALL_GEMINI_FALLBACK", "1").strip().lower() not in ("0", "false", "off")
+        self.fallback_chain = gemini_fallback_chain(clean) if (auto_fallback and env_fb) else [clean]
+        if not self.fallback_chain:
+            self.fallback_chain = [GEMINI_FREE_FALLBACK_MODELS[0]]
+        self.primary_model = self.fallback_chain[0]
+        # Start on the first non-cooldown model in the chain if fallback is enabled.
+        initial = (
+            _FALLBACK_TRACKER.ordered_candidates(self.fallback_chain)[0]
+            if len(self.fallback_chain) > 1
+            else self.primary_model
+        )
+        self.model = initial
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        self._thinking_mode = thinking
+        self._thinking_by_model: dict[str, dict | None] = {}
         # Flash models think by default; for a control loop latency matters more.
-        self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self.thinking = self._thinking_for(self.model)
         self.timing = StreamTiming()
+        self.first_token_timeout_s = (
+            float(first_token_timeout_s) if first_token_timeout_s is not None else _env_timeout_s()
+        )
+        self.persist_status = persist_status
+        self.status_path = status_path
+        self.on_model_switch = on_model_switch
+        self.last_switch_notice: str = ""
+        if self.persist_status and len(self.fallback_chain) > 1:
+            _FALLBACK_TRACKER.mark_active(
+                self.model,
+                configured=self.configured_model,
+                persist=True,
+                status_path=self.status_path,
+            )
 
-    async def stream(
+    def _thinking_for(self, model: str) -> dict | None:
+        if model in self._thinking_by_model:
+            return self._thinking_by_model[model]
+        val = default_thinking(model) if self._thinking_mode == "auto" else self._thinking_mode
+        self._thinking_by_model[model] = val
+        return val
+
+    @property
+    def active_rank(self) -> int:
+        return (
+            GEMINI_FREE_FALLBACK_MODELS.index(self.model) + 1
+            if self.model in GEMINI_FREE_FALLBACK_MODELS
+            else 1
+        )
+
+    @property
+    def is_fallback_active(self) -> bool:
+        return self.model != self.primary_model
+
+    async def _stream_single_model(
         self,
+        model: str,
         messages: list[Message],
-        *,
-        images: Sequence[Frame] = (),
-        tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        images: Sequence[Frame],
+        tools: Sequence[ToolSpec],
+        max_tokens: int,
+        use_first_token_timeout: bool,
     ) -> AsyncIterator[str]:
-        if not self._key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
-        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
+        url = f"{self.base_url}/models/{model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+        thinking = self._thinking_for(model)
+        self.model = model
+        self.name = f"gemini:{model}"
+        self.thinking = thinking
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking, model=self.model)
+        payload = build_payload(messages, images, max_tokens, thinking, model=model)
         planner = has_planner_tools(tools)
         if tools:
             payload["tools"] = [
@@ -260,16 +617,33 @@ class GeminiProvider:
             calls = []
             finished = False
             try:
-                async for ev in sse_json(
+                raw_iter = sse_json(
                     url,
                     headers=headers,
                     payload=payload,
                     timing=self.timing,
                     base_url=self.base_url,
-                    model_spec=self.name,
-                ):
+                    model_spec=f"gemini:{model}",
+                ).__aiter__()
+                first_event = True
+                while True:
+                    try:
+                        if first_event and use_first_token_timeout and self.first_token_timeout_s > 0:
+                            async with asyncio.timeout(self.first_token_timeout_s):
+                                ev = await raw_iter.__anext__()
+                        else:
+                            ev = await raw_iter.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    first_event = False
                     if "error" in ev:
-                        raise ProviderError(f"Gemini error: {stream_error_text(ev['error'])}")
+                        err_obj = ev["error"]
+                        err_code = err_obj.get("code") if isinstance(err_obj, Mapping) else None
+                        status_int = err_code if isinstance(err_code, int) else None
+                        raise ProviderError(
+                            f"Gemini error: {stream_error_text(err_obj)}",
+                            status=status_int,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             if planner:
@@ -314,12 +688,104 @@ class GeminiProvider:
             # An empty or blocked reply yields nothing: the loop ends the turn
             # with "the planner returned no text" (public #1064, #1165).
             if retried and yielded:
+                self._thinking_by_model[model] = None
                 self.thinking = None
             self.timing.mark_done()
             if planner:
                 yield commands(calls, finished and not self.timing.truncated)
             return
 
+    async def stream(
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        if not self._key:
+            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+
+        use_fallback = len(self.fallback_chain) > 1
+        candidates = (
+            _FALLBACK_TRACKER.ordered_candidates(self.fallback_chain)
+            if use_fallback
+            else list(self.fallback_chain)
+        )
+        last_exc: Exception | None = None
+        for idx, cand in enumerate(candidates):
+            yielded_any = False
+            try:
+                async for chunk in self._stream_single_model(
+                    cand,
+                    messages,
+                    images,
+                    tools,
+                    max_tokens,
+                    use_first_token_timeout=use_fallback,
+                ):
+                    if not yielded_any:
+                        yielded_any = True
+                        if use_fallback:
+                            _FALLBACK_TRACKER.mark_active(
+                                cand,
+                                configured=self.configured_model,
+                                persist=self.persist_status,
+                                status_path=self.status_path,
+                            )
+                    yield chunk
+                if use_fallback and not yielded_any:
+                    _FALLBACK_TRACKER.mark_active(
+                        cand,
+                        configured=self.configured_model,
+                        persist=self.persist_status,
+                        status_path=self.status_path,
+                    )
+                return
+            except (ProviderError, TimeoutError, httpx.TimeoutException) as exc:
+                if yielded_any or not use_fallback:
+                    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                        raise ProviderError(f"Gemini ({cand}) timed out after {self.first_token_timeout_s:g}s") from exc
+                    raise
+                classified = _classify_fallback_error(exc, self.first_token_timeout_s)
+                if classified is None:
+                    raise
+                state_code, reason_label, cooldown_s = classified
+                last_exc = exc
+                next_model = candidates[idx + 1] if idx + 1 < len(candidates) else None
+                _FALLBACK_TRACKER.mark_failed(
+                    cand,
+                    state_code,
+                    reason_label,
+                    cooldown_s,
+                    next_model=next_model,
+                    configured=self.configured_model,
+                    persist=self.persist_status,
+                    status_path=self.status_path,
+                )
+                if next_model is not None:
+                    notice = f"สลับโมเดลสำรองอัตโนมัติ: {cand} → {next_model} ({reason_label})"
+                    self.last_switch_notice = notice
+                    print(f"[gemini-fallback] {cand} -> {next_model} ({reason_label})", file=sys.stderr, flush=True)
+                    if self.on_model_switch is not None:
+                        try:
+                            self.on_model_switch(cand, next_model, reason_label)
+                        except Exception:
+                            pass
+                    continue
+                break
+
+        detail = str(last_exc) if last_exc else "all fallback models unavailable"
+        raise ProviderError(
+            f"Gemini auto-fallback exhausted all {len(candidates)} models (last: {detail})"
+        )
+
 
 def create(model: str, config) -> GeminiProvider:
-    return GeminiProvider(model, config.api_key("gemini"), config.base_url("gemini"))
+    return GeminiProvider(
+        model,
+        config.api_key("gemini"),
+        config.base_url("gemini"),
+        auto_fallback=True,
+        persist_status=True,
+    )

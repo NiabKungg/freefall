@@ -10,7 +10,7 @@
 pub mod brain;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use serde_json::Value;
 
 pub const SESSION_PATH: &str = "/v1/session";
 pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
@@ -525,6 +525,42 @@ pub struct TaskUpdated {
     pub origin: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveState {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveTranscript {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(rename = "final", default)]
+    pub is_final: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct InkDraw {
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub params: Option<Value>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub clear: Option<bool>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -536,6 +572,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    InkDraw(InkDraw),
     Other(String),
 }
 
@@ -564,6 +603,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

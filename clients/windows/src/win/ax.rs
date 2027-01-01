@@ -15,9 +15,10 @@
 //! password field.
 
 use freefall_client_core::backend::{Accessibility, AxAction};
-use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::privacy::{self, AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
@@ -327,5 +328,39 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+
+    fn foreground_target(&mut self) -> Option<(TargetBinding, String)> {
+        // SAFETY: plain OS query returning the current foreground HWND.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return None;
+        }
+        let (pid, _) = probe::owner_of(fg);
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let start_time = probe::start_time(pid)?;
+        let exe = probe::image_path(pid).unwrap_or_default();
+        let title = probe::title(fg.0 as isize);
+        if privacy::is_password_manager(&exe, &title) {
+            return None;
+        }
+        let app_name = exe
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&exe)
+            .strip_suffix(".exe")
+            .or_else(|| {
+                exe.rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&exe)
+                    .strip_suffix(".EXE")
+            })
+            .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(&exe))
+            .trim()
+            .to_string();
+        let app_name = if app_name.is_empty() { title } else { app_name };
+        Some((TargetBinding { pid, start_time }, app_name))
     }
 }

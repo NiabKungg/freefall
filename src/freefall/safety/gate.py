@@ -642,6 +642,33 @@ def windows_asks(text: str) -> bool:
     return _windows_search(WINDOWS_ASK_TEXT, text)
 
 
+_GIT_PREFIX = r"(?:^|[;&|(\r\n])\s*git(?:\.exe)?(?:\s+(?:-[A-Za-z]|--[\w-]+)(?:\s+\S+)?)*\s+"
+_CODING_GIT_PUSH = re.compile(_GIT_PREFIX + r"push\b", re.IGNORECASE)
+_CODING_GIT_RESET_HARD = re.compile(_GIT_PREFIX + r"reset\b[^\r\n;&|]*--hard\b", re.IGNORECASE)
+_CODING_GIT_CLEAN = re.compile(
+    _GIT_PREFIX + r"clean\b[^\r\n;&|]*(?:\s-[a-zA-Z]*f[a-zA-Z]*\b|\s--force\b)",
+    re.IGNORECASE,
+)
+_CODING_TERMINAL_DELETE = re.compile(
+    r"(?:^|[;&|(\r\n])\s*(?:rm|unlink|shred|del|erase|rmdir|rd|remove-item|ri)(?:\.exe)?(?=\s+\S)",
+    re.IGNORECASE,
+)
+
+
+def coding_risky_command(text: str) -> str | None:
+    """Force confirmation for destructive coding commands (git push,
+    git reset --hard, git clean -f, and terminal file-deletion commands)."""
+    if _CODING_GIT_PUSH.search(text):
+        return "risky git command: git push"
+    if _CODING_GIT_RESET_HARD.search(text):
+        return "risky git command: git reset --hard"
+    if _CODING_GIT_CLEAN.search(text):
+        return "risky git command: git clean"
+    if _CODING_TERMINAL_DELETE.search(text):
+        return "deletes files in terminal"
+    return None
+
+
 # Two more Windows checks next to WINDOWS_DENY_TEXT; they only add denies.
 # WINDOWS_DENY_COMMAND reads command positions the way cmd splits words
 # (, ; = and switches attached to the shell), the value of `set NAME=` and a
@@ -4624,9 +4651,11 @@ class SafetyGate:
         platform: str | None = None,
         fast_path: bool = True,
         profile: str = GATE_MAIN,
+        windows_drive_trust_return: bool = False,
     ):
         if profile not in (GATE_MAIN, GATE_FLOOR):
             raise ValueError(f"unknown gate profile {profile!r}")
+        self.windows_drive_trust_return = windows_drive_trust_return
         # Which asks this gate keeps (Config.gate_profile, the module notes
         # above GATE_MAIN): "floor" runs _assess_floor and _ordered_floor.
         self.profile = profile
@@ -4833,6 +4862,8 @@ class SafetyGate:
         # see #358 and #378 for what it does not.
         if ansi_c_spells_command(text):
             return Verdict("confirm", ESCAPED_REASON)
+        if not has_line_break(text) and (coding_why := coding_risky_command(text)):
+            return Verdict("confirm", coding_why, force=True)
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
@@ -4848,6 +4879,9 @@ class SafetyGate:
                 return v
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
+                coding_why = coding_risky_command(text)
+                if coding_why:
+                    return Verdict("confirm", f"{MULTILINE_REASON} ({coding_why})", force=True)
                 return Verdict("confirm", MULTILINE_REASON)
             mods = self.held_keys(held) & CHORD_MODIFIERS
             if mods:
@@ -6386,6 +6420,8 @@ class SafetyGate:
         if term is not None:
             return f"the focused element is {element_describe(term)}, where Return runs the line"
         if not els and not under and may_run_shell_line(app):
+            if self.platform == "windows" and self.windows_drive_trust_return and app is None:
+                return ""
             # With a known front app that runs no shell line (Safari, Mail)
             # the focused-Return floor still asks, following the
             # confirmations switch as on main.

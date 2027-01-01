@@ -45,7 +45,10 @@ pub struct Gate {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Stored {
+    #[serde(default)]
     accepted: BTreeSet<String>,
+    #[serde(default)]
+    drive_accepted: bool,
 }
 
 impl Gate {
@@ -71,19 +74,74 @@ impl Gate {
         Gate::new(default_path(), yes, Box::new(ask_terminal))
     }
 
-    /// The recipients accepted so far; None before the first yes.
-    fn accepted(&self) -> Option<BTreeSet<String>> {
+    fn load_stored(&self) -> Option<Stored> {
         let text = std::fs::read_to_string(self.path.as_ref()?).ok()?;
-        serde_json::from_str::<Stored>(&text).ok().map(|s| s.accepted)
+        serde_json::from_str::<Stored>(&text).ok()
     }
 
-    fn remember(&self, accepted: BTreeSet<String>) -> Result<(), String> {
+    fn save_stored(&self, stored: &Stored) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         if let Some(dir) = path.parent() {
             create_private_dir(dir).map_err(|e| format!("cannot keep the consent in {}: {e}", dir.display()))?;
         }
-        let text = serde_json::to_string_pretty(&Stored { accepted }).expect("a set of strings serializes");
+        let text = serde_json::to_string_pretty(stored).expect("stored consent serializes");
         std::fs::write(path, text).map_err(|e| format!("cannot keep the consent in {}: {e}", path.display()))
+    }
+
+    /// The recipients accepted so far; None before the first yes.
+    fn accepted(&self) -> Option<BTreeSet<String>> {
+        self.load_stored().map(|s| s.accepted)
+    }
+
+    fn remember(&self, accepted: BTreeSet<String>) -> Result<(), String> {
+        let mut stored = self.load_stored().unwrap_or_default();
+        stored.accepted = accepted;
+        self.save_stored(&stored)
+    }
+
+    /// Explicit consent for Drive mode (real mouse and keyboard input), stored
+    /// separately from screen-sharing recipients.
+    pub fn check_drive(
+        &mut self,
+        full_screen: bool,
+        output: &mut dyn FnMut(String),
+        idle: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let mut stored = self.load_stored().unwrap_or_default();
+        if stored.drive_accepted {
+            output("drive consent: accepted on an earlier run".into());
+            return Ok(());
+        }
+        let scope = if full_screen {
+            "across all windows on your desktop (full screen)"
+        } else {
+            "inside the bound Private-mode app"
+        };
+        if self.yes {
+            output(format!("drive consent: accepted with --yes ({scope})"));
+        } else {
+            let question = format!(
+                "Drive mode allows Freefall to move your real mouse and press real keys {scope}. \
+                 Press Esc twice at any time to stop everything (note: Windows Administrator windows \
+                 cannot deliver Esc twice to a non-elevated client). \
+                 Type y and Enter to allow Drive mode, or press Enter/n to cancel: "
+            );
+            let answer = (self.ask)(&question, idle);
+            let yes = answer.as_deref().is_some_and(|a| {
+                let a = a.trim().to_ascii_lowercase();
+                a == "y" || a == "yes"
+            });
+            if !yes {
+                return Err(match answer {
+                    None => "drive mode refused: needs your explicit yes in a terminal (or --yes)".into(),
+                    Some(_) => "drive mode refused: you did not allow Drive mode".into(),
+                });
+            }
+            output(format!("drive consent: accepted ({scope})"));
+        }
+        stored.drive_accepted = true;
+        self.save_stored(&stored)?;
+        Ok(())
     }
 
     /// Ok once the user accepted every name in `recipients` (now or on an

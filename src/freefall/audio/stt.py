@@ -5,6 +5,7 @@
   gemini:<model>          Google Gemini generateContent with inline WAV audio
   whisper-local[:<model>] a Whisper server on this Mac (whisper.cpp or faster-whisper),
                           loopback only: the audio never leaves the machine (README: Voice that stays on your Mac)
+  hex[:<model>]           local Hex CLI GPU transcription (e.g. hex:qwen3_asr_1_7b), on-device, no key
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
@@ -19,13 +20,22 @@ means the service detects it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
+import json
 import math
+import os
 import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
 import time
 import wave
+from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -40,7 +50,14 @@ from ..redact import redact
 # LANGUAGES and voice_stays_local are still imported from here; they live
 # where the brain can read them at start without the HTTP clients.
 from .languages import LANGUAGES, language_name, normalize_language  # noqa: F401
-from .local_speech import LOCAL_VENDOR, LocalSpeechError, LocalTranscription, is_local, voice_stays_local  # noqa: F401
+from .local_speech import (  # noqa: F401
+    HEX_VENDOR,
+    LOCAL_VENDOR,
+    LocalSpeechError,
+    LocalTranscription,
+    is_local,
+    voice_stays_local,
+)
 
 
 def client(base_url: str = "") -> httpx.AsyncClient:
@@ -87,6 +104,73 @@ def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
     return buf.getvalue()
 
 
+# Common Whisper silence hallucinations (Thai & English).
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subtitles by",
+        "amara.org",
+        "ขอบคุณที่รับชม",
+        "ขอบคุณครับที่รับชม",
+        "ขอบคุณค่ะที่รับชม",
+        "ขอบคุณที่ติดตาม",
+        "โปรดกดติดตาม",
+        "โปรดติดตามตอนต่อไป",
+        "โปรดติดตามตอนต่อไปนะครับ",
+        "โปรดติดตามตอนต่อไปนะคะ",
+        "อย่าลืมกดติดตาม",
+    }
+)
+
+
+def normalize_pcm16(pcm: bytes, target_peak: float = 0.72, max_gain: float = 6.0) -> bytes:
+    """Boost quiet microphone recordings (e.g. peak 10-14%) so Whisper does not
+    hallucinate foreign languages, without amplifying pure silence/fan noise."""
+    n = len(pcm) // 2
+    if n == 0:
+        return pcm
+    samples = struct.unpack(f"<{n}h", pcm[: n * 2])
+    peak = max(abs(s) for s in samples)
+    # Ignore near-silence (< ~1.2% full scale) so background hum is never amplified.
+    if peak < 400:
+        return pcm
+    desired = int(32767 * target_peak)
+    if peak >= desired:
+        return pcm
+    gain = min(max_gain, desired / peak)
+    if gain <= 1.15:
+        return pcm
+    boosted = [max(-32768, min(32767, int(round(s * gain)))) for s in samples]
+    return struct.pack(f"<{n}h", *boosted)
+
+
+_REPEAT_HALLUCINATION_RE = re.compile(r"^(.{1,6})\1{2,}$")
+
+
+def is_thai_or_english(text: str) -> bool:
+    """True when `text` consists primarily of Thai (U+0E00..U+0E7F) and/or ASCII
+    English letters, rejecting Russian (Cyrillic), Icelandic, CJK, Arabic, and
+    repeated-syllable speaker-echo hallucinations (e.g. 'การการการการ')."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower().strip(".!?, ")
+    if low in _HALLUCINATION_PHRASES:
+        return False
+    compact = re.sub(r"\s+", "", low)
+    if len(compact) >= 4 and _REPEAT_HALLUCINATION_RE.match(compact):
+        return False
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if not letters:
+        return True
+    allowed = sum(
+        1 for ch in letters if ("\u0e00" <= ch <= "\u0e7f") or ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+    )
+    return (allowed / len(letters)) >= 0.85
+
+
 # Local OpenAI-compatible servers (LiteLLM, vLLM, faster-whisper-server, ...)
 # often run without a key, like the openai-compatible planner provider.
 KEYLESS_VENDORS = {"openai-compatible"}
@@ -103,13 +187,22 @@ def _json_object(resp: httpx.Response, label: str) -> dict:
 
 
 class OpenAITranscription:
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai", language: str = ""):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str = "openai",
+        language: str = "",
+        prompt: str = "",
+    ):
         self.model = model
         self.vendor = vendor
         self.name = f"{vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
+        self.prompt = (prompt or "").strip()
         self.last_ms = 0.0
         self.last_request: dict[str, str] = {}  # form fields of the last call (tests, logs); never the key
 
@@ -117,29 +210,49 @@ class OpenAITranscription:
         data = {"model": self.model, "response_format": "json"}
         if self.language:
             data["language"] = self.language
+        if self.prompt:
+            data["prompt"] = self.prompt
         return data
 
     @property
     def key_missing(self) -> bool:
         return not self._key and self.vendor not in KEYLESS_VENDORS
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if self.key_missing:
-            raise MissingSTTKey(self.name)
-        t0 = time.perf_counter()
-        data = self.form()
+    async def _post_transcription(self, wav: bytes, language: str) -> str:
+        data = {"model": self.model, "response_format": "json"}
+        if language:
+            data["language"] = language
+        if self.prompt:
+            data["prompt"] = self.prompt
         self.last_request = data
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data=data,
-            files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
+            files={"file": ("audio.wav", wav, "audio/wav")},
             timeout=httpx.Timeout(30.0),
         )
-        self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
         return (_json_object(resp, "STT").get("text") or "").strip()
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if self.key_missing:
+            raise MissingSTTKey(self.name)
+        t0 = time.perf_counter()
+        wav = pcm_to_wav(normalize_pcm16(pcm), rate)
+        text = await self._post_transcription(wav, self.language)
+        # Guard against Whisper hallucinating Russian/Icelandic/etc. when the
+        # user only speaks Thai and English: retry once with the alternate
+        # language ("th" <-> "en"), and drop any remaining foreign gibberish.
+        if text and self.language in ("th", "en") and not is_thai_or_english(text):
+            alt_lang = "en" if self.language == "th" else "th"
+            retry = await self._post_transcription(wav, alt_lang)
+            text = retry if (retry and is_thai_or_english(retry)) else ""
+        elif text and self.language in ("th", "en") and text.lower().strip(".!?, ") in _HALLUCINATION_PHRASES:
+            text = ""
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        return text
 
 
 class GeminiTranscription:
@@ -306,8 +419,8 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
-        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
+    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0, prompt: str = ""):
+        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language, prompt)
         self.timeout_s = timeout_s
 
     @property
@@ -325,7 +438,7 @@ class LocalWhisper(OpenAITranscription):
         t0 = time.perf_counter()
         data = self.form()
         self.last_request = data
-        wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
+        wav = pcm_to_wav(resample(normalize_pcm16(pcm), rate, LOCAL_RATE), LOCAL_RATE)
         url = f"{self.base_url}/audio/transcriptions"
         try:
             async with self._client() as c:
@@ -469,17 +582,206 @@ class FakeSTT:
         return " ".join(words[:n])
 
 
-def make_stt(spec: str, config: Config) -> STT:
+class FallbackSTT:
+    """Try `primary` first, and automatically fall back to `fallback` when the
+    primary server fails, disconnects, or times out (for example `whisper-local`
+    falling back to `groq:whisper-large-v3-turbo`)."""
+
+    def __init__(self, primary: STT, fallback: STT):
+        self.primary = primary
+        self.fallback = fallback
+        self.name = primary.name
+        self.last_used = primary.name
+        self.last_ms = 0.0
+        self.last_fallback_reason = ""
+
+    @property
+    def key_missing(self) -> bool:
+        return missing_key(self.primary) and missing_key(self.fallback)
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        self.last_fallback_reason = ""
+        if missing_key(self.primary) and not missing_key(self.fallback):
+            self.last_fallback_reason = f"{self.primary.name} key missing"
+            text = await self.fallback.transcribe(pcm, rate)
+            self.last_used = self.fallback.name
+            self.last_ms = getattr(self.fallback, "last_ms", 0.0)
+            return text
+        try:
+            text = await self.primary.transcribe(pcm, rate)
+            self.last_used = self.primary.name
+            self.last_ms = getattr(self.primary, "last_ms", 0.0)
+            return text
+        except (AudioTooLong, SpeechOff):
+            raise
+        except Exception as primary_exc:
+            if missing_key(self.fallback):
+                raise
+            self.last_fallback_reason = f"{self.primary.name} failed ({type(primary_exc).__name__})"
+            try:
+                text = await self.fallback.transcribe(pcm, rate)
+            except Exception:
+                raise primary_exc from None
+            self.last_used = self.fallback.name
+            self.last_ms = getattr(self.fallback, "last_ms", 0.0)
+            return text
+
+
+HEX_DEFAULT_MODEL = "qwen3_asr_1_7b"
+
+
+def find_hex_bin() -> str | None:
+    """Locate the local Hex CLI executable (`hex.com` / `hex.exe` / `hex`)."""
+    env_bin = (os.environ.get("FREEFALL_HEX_BIN") or "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("hex.com", "hex"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        shim = Path(appdata) / "hex" / "bin" / "hex.com"
+        if shim.is_file():
+            return str(shim)
+        versions_dir = Path(appdata) / "hex" / "versions"
+        if versions_dir.is_dir():
+            candidates = sorted(versions_dir.glob("*/hex.exe"), reverse=True)
+            if candidates:
+                return str(candidates[0])
+        local_appdata = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        local_exe = Path(local_appdata) / "hex" / "hex.exe"
+        if local_exe.is_file():
+            return str(local_exe)
+    elif sys.platform == "darwin":
+        mac_bin = Path("/Applications/Hex.app/Contents/MacOS/hex")
+        if mac_bin.is_file():
+            return str(mac_bin)
+    return None
+
+
+def _parse_hex_json(raw: str) -> dict:
+    """Extract the JSON object from `hex transcribe --json` stdout."""
+    text = raw.strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        start = text.rfind("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+                return data if isinstance(data, dict) else {}
+            except ValueError:
+                pass
+    raise LocalSpeechError("Hex answer unreadable.", f"Hex returned unreadable JSON: {text[:160]}")
+
+
+class HexTranscription:
+    """On-device GPU speech-to-text via the locally installed Hex CLI
+    (e.g. `hex:qwen3_asr_1_7b`). Audio stays on this computer and requires no
+    API key. Uses `hex transcribe --model <id> --json <wav>` which never pastes
+    or writes to Hex History."""
+
+    def __init__(
+        self,
+        model: str = HEX_DEFAULT_MODEL,
+        language: str = "",
+        bin_path: str | None = None,
+        timeout_s: float = 25.0,
+    ):
+        self.model = (model or HEX_DEFAULT_MODEL).strip()
+        self.name = f"{HEX_VENDOR}:{self.model}"
+        self.language = normalize_language(language)
+        self.bin_path = bin_path
+        self.timeout_s = timeout_s
+        self.last_ms = 0.0
+
+    @property
+    def key_missing(self) -> bool:
+        return False
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from .sources import resample
+
+        exe = self.bin_path or find_hex_bin()
+        if not exe:
+            raise LocalSpeechError(
+                "Hex CLI not found.",
+                "Hex CLI was not found on this computer. Install Hex or set FREEFALL_HEX_BIN.",
+            )
+        t0 = time.perf_counter()
+        wav = pcm_to_wav(resample(normalize_pcm16(pcm), rate, LOCAL_RATE), LOCAL_RATE)
+        fd, tmp_name = tempfile.mkstemp(prefix="freefall-hex-", suffix=".wav")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(wav)
+            cmd = [exe, "transcribe", "--model", self.model, "--json"]
+            # Keeping Hex on its default "auto" language lets the warm Hex daemon
+            # reuse the loaded GPU model (~1s vs ~6s) and natively handles Thai+English
+            # code-switching. Only pass --language if explicitly forced or outside th/en.
+            force_lang = os.environ.get("FREEFALL_HEX_FORCE_LANG", "").strip() == "1"
+            if self.language and (force_lang or self.language not in ("th", "en")):
+                cmd.extend(["--language", self.language])
+            cmd.append(str(tmp_path))
+
+            kwargs: dict = {
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+            proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_s)
+            except TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.communicate()
+                except Exception:
+                    pass
+                raise LocalSpeechError(
+                    "Hex transcription timed out.",
+                    f"Hex CLI ({self.model}) timed out after {self.timeout_s:.0f}s.",
+                ) from None
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        stdout_text = stdout_b.decode("utf-8", errors="replace")
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            detail = stderr_text or stdout_text.strip() or f"exit {proc.returncode}"
+            raise LocalSpeechError(
+                f"Hex transcription failed (exit {proc.returncode}).",
+                f"Hex CLI ({self.model}) failed (exit {proc.returncode}): {detail[:200]}",
+            )
+        data = _parse_hex_json(stdout_text)
+        text = (data.get("text") or "").strip()
+        if text and self.language in ("th", "en") and not is_thai_or_english(text):
+            return ""
+        return text
+
+
+def _make_single_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     language = getattr(config, "stt_language", "")
+    prompt = getattr(config, "stt_prompt", "")
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "off":
         return OffSTT()
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language, prompt=prompt)
+    if vendor == HEX_VENDOR:
+        return HexTranscription(model, language=language)
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
+        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language, prompt)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
     if is_local(spec):
@@ -487,3 +789,25 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")
+
+
+def make_stt(spec: str, config: Config) -> STT:
+    primary = _make_single_stt(spec, config)
+    raw_fallback = (getattr(config, "stt_fallback", "") or "").strip()
+    if not raw_fallback or raw_fallback.lower() == "off":
+        return primary
+    chain = [s.strip() for s in raw_fallback.split(",") if s.strip() and s.strip().lower() != "off"]
+    seen = {spec.strip()}
+    backends: list[STT] = [primary]
+    for fb_spec in chain:
+        if fb_spec in seen:
+            continue
+        seen.add(fb_spec)
+        backends.append(_make_single_stt(fb_spec, config))
+    if len(backends) == 1:
+        return primary
+    # Fold right-to-left so backends[0] tries backends[1], which falls back to backends[2], ...
+    cur = backends[-1]
+    for prev in reversed(backends[:-1]):
+        cur = FallbackSTT(prev, cur)
+    return cur

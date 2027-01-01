@@ -18,6 +18,7 @@ from .. import __version__, draw, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
+from ..audio.refine import refine_transcript
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -496,6 +497,36 @@ LIVE_HEARS_NOW = "Live hears you now: say it again."
 _CUT_OFF_OPEN = frozenset({"open", "open a", "open an", "open the"})
 
 
+# Explicit interruption/correction phrases (Thai & English) that should cancel
+# a currently running task and immediately pivot to the new spoken command.
+_INTERRUPT_PREFIXES = (
+    "ไม่ใช่",
+    "ไม่เอา",
+    "ไม่ต้อง",
+    "อย่าเพิ่ง",
+    "เดี๋ยวก่อน",
+    "หยุดก่อน",
+    "หยุด",
+    "ยกเลิก",
+    "เปลี่ยนเป็น",
+    "เปลี่ยนใจ",
+    "cancel ",
+    "stop ",
+    "wait,",
+    "wait ",
+    "no,",
+    "no ",
+    "never mind",
+    "nevermind",
+)
+
+
+def is_explicit_interrupt(text: str) -> bool:
+    """True only when the user explicitly tells Freefall to cancel/change course."""
+    low = (text or "").strip().lower()
+    return any(low.startswith(p) for p in _INTERRUPT_PREFIXES)
+
+
 def cut_off_open(text: str) -> bool:
     return " ".join(text.casefold().rstrip(" .!?…").split()) in _CUT_OFF_OPEN
 
@@ -529,6 +560,9 @@ class Session:
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
+        # Follow-up speech captured while a previous utterance is still transcribing
+        # (e.g. user paused mid-sentence in Hands-Free mode); merged instead of dropped.
+        self._pending_audio: bytes | None = None
         self.job = None
         # A task list (tasks/queue.py) runs its tasks one after another from
         # this job; each task still runs as `job`. Busy while it runs.
@@ -1124,20 +1158,62 @@ class Session:
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+            # If the user continued speaking while the first clip was transcribing,
+            # transcribe that follow-up audio too and merge into one complete command.
+            while self._pending_audio is not None:
+                extra_pcm, self._pending_audio = self._pending_audio, None
+                if heard_speech(extra_pcm, 24000):
+                    extra_text = clean_transcript(await self.transcribe(extra_pcm))
+                    if extra_text:
+                        text = f"{text} {extra_text}".strip() if text else extra_text
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
+            if text:
+                log(f"heard ({self.cfg.stt}): {text!r}")
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
+            raw_text = text
+            if getattr(self.cfg, "stt_refine", False) and not is_stop(text):
+                await self.emit(
+                    "computer.label.updated",
+                    label="Thinking",
+                    detail=f"กำลังตรวจคำ: {text}",
+                )
+                front = self.state.get("frontmost_app")
+                recent = [q for q, _, _ in self.history[-3:]]
+                refined = await refine_transcript(
+                    text,
+                    self.cfg,
+                    front_app=front if isinstance(front, str) else None,
+                    recent_tasks=recent,
+                )
+                if refined.error:
+                    log(f"refine skipped ({refined.model}, {refined.elapsed_ms:.0f}ms): {refined.error}")
+                elif refined.changed:
+                    log(
+                        f"refined ({refined.model}, {refined.elapsed_ms:.0f}ms): "
+                        f"{raw_text!r} -> {refined.text!r}"
+                    )
+                    if refined.text:
+                        await self.emit(
+                            "computer.label.updated",
+                            label="Thinking",
+                            detail=f"แก้คำสั่ง: {raw_text} → {refined.text}",
+                        )
+                text = clean_transcript(refined.text)
+                if not text:
+                    await self.emit("error", code="audio", message="No speech heard")
+                    return
             if cut_off_open(text):
                 # Talk released right after "Open": ask instead of letting the
                 # planner guess what to open. The next recording runs as usual.
                 await self.emit("error", code="audio", message=CUT_OFF_OPEN)
                 return
             failure = "Speech recognized. Task did not start."
-            if is_stop(text):
-                # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
+            if is_stop(text) or text.strip().rstrip(".!?, ") in ("หยุด", "หยุดก่อน", "พอ", "พอแล้ว", "ยกเลิก"):
+                # "stop", "arrête", "توقف", "หยุด" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
@@ -1150,7 +1226,42 @@ class Session:
                 # and a Drive answer above still count.
                 await self.emit("error", code="audio", message=LIVE_HEARS_NOW)
                 return
+            if getattr(self.cfg, "stt_confirm", False):
+                key = uuid.uuid4().hex
+                summary = f'Voice command: "{text}"'
+                if text != raw_text:
+                    summary += f'\n(raw: "{raw_text}")'
+                await self.emit("computer.label.updated", label="Waiting for you", detail=summary)
+                approved = await self.request(
+                    key,
+                    "confirm.request",
+                    15,
+                    confirm_id=key,
+                    cmd_id=f"voice_{key[:8]}",
+                    summary=summary,
+                    countdown_s=10,
+                )
+                if approved is not True:
+                    await self.emit("computer.label.updated", label="Idle", detail="Cancelled voice command")
+                    return
             if not self.guard_tripped():
+                if self.planning_busy() and not self.stopping:
+                    if getattr(self.cfg, "stt_barge_in", False) and is_explicit_interrupt(text):
+                        log("barge-in: user explicitly interrupted; stopping active task to pivot")
+                        await self.emit(
+                            "computer.label.updated",
+                            label="Thinking",
+                            detail=f"เปลี่ยนคำสั่ง: {text}",
+                        )
+                        await self.stop(reason="User interrupted with a new voice command")
+                    else:
+                        # Keep the current task running and queue the new spoken command behind it.
+                        log(f"voice: keeping active task running and queuing follow-up: {text!r}")
+                        await self.emit(
+                            "computer.label.updated",
+                            label="Working",
+                            detail=f"ต่อคิวคำสั่ง: {text}",
+                        )
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -1267,6 +1378,13 @@ class Session:
                 # tap shorter than the mic's start-up sends no PCM, and a
                 # second utterance can end while the first is transcribing.
                 if self.transcription and not self.transcription.done():
+                    if getattr(self.cfg, "stt_barge_in", False) and self.audio:
+                        # Coalesce continuation speech instead of dropping it mid-sentence.
+                        chunk = bytes(self.audio)
+                        self._pending_audio = (self._pending_audio + chunk) if self._pending_audio else chunk
+                        self.drop_audio()
+                        log("voice: queued follow-up speech to merge with active transcription")
+                        return
                     self.drop_audio()  # never prepend it to the next utterance
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
                     return
@@ -1562,8 +1680,21 @@ class Session:
         read_back = read_back_flags(cfg, client_platform)
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
+        prov = model or get_provider(spec, cfg)
+        if hasattr(prov, "on_model_switch"):
+            def _on_model_switch(old_m: str, new_m: str, reason: str) -> None:
+                notice = f"สลับโมเดลสำรอง: {old_m} → {new_m} ({reason})"
+                log(notice)
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("computer.label.updated", label="Thinking", detail=notice)
+                    )
+                except RuntimeError:
+                    pass
+
+            prov.on_model_switch = _on_model_switch
         b = SessionBrain(
-            provider=model or get_provider(spec, cfg),
+            provider=prov,
             escalation_provider=(
                 get_provider(cfg.escalate_model, cfg)
                 if planned and spec == cfg.provider and cfg.escalate_model and not scripted(spec)
@@ -1585,6 +1716,7 @@ class Session:
             config=BrainConfig(
                 planner_tools=cfg.planner_tools if planned else "off",
                 dry_run=self.mode == "dry-run",
+                verify_done=getattr(cfg, "verify_done", True),
                 max_turns=cfg.turns_for(self.mode),
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
@@ -2097,6 +2229,17 @@ class Session:
                 self._log_task_start(t.id)
             await self.publish_tasks()
             await self.label("Thinking")
+            fb_chain = getattr(b.provider, "fallback_chain", None)
+            active_m = getattr(b.provider, "model", "")
+            if fb_chain and len(fb_chain) > 1 and active_m:
+                rank = getattr(b.provider, "active_rank", 1)
+                is_fb = getattr(b.provider, "is_fallback_active", False)
+                model_detail = (
+                    f"โมเดลสำรอง (#{rank}): {active_m}"
+                    if is_fb
+                    else f"โมเดล: {active_m} (#{rank})"
+                )
+                await self.emit("computer.label.updated", label="Thinking", detail=model_detail)
             async with asyncio.timeout(self.cfg.max_seconds) as deadline:
                 self.task_deadline = deadline  # a Drive ask's wait is added to it
                 await self.fresh(allow_held=True)

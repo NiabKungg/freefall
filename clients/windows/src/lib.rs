@@ -28,6 +28,7 @@ pub mod hooks;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod ptt;
 pub mod uia;
 pub mod winlist;
 
@@ -96,10 +97,9 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
-    // A run without --text only checks the connection: no capture backend,
-    // no input hooks; the fake ones stand in and no frame is sent. It still
-    // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    // A run without --text or --voice only checks the connection: no capture
+    // backend, no input hooks; the fake ones stand in and no frame is sent.
+    let result = if a.text.is_none() && !a.voice {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -150,18 +150,81 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         None => None,
     };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    if a.voice
+        && let Ok(hk) = ptt::PttHotkey::parse(&a.ptt_hotkey)
+    {
+        let mut ignored: Vec<u32> = hk.groups.iter().flatten().map(|&vk| vk as u32).collect();
+        if ignored.contains(&0xA4) || ignored.contains(&0xA5) {
+            ignored.push(0x12); // VK_MENU
+        }
+        if ignored.contains(&0xA2) || ignored.contains(&0xA3) {
+            ignored.push(0x11); // VK_CONTROL
+        }
+        if ignored.contains(&0xA0) || ignored.contains(&0xA1) {
+            ignored.push(0x10); // VK_SHIFT
+        }
+        win::monitor::Monitor::set_ignored_vks(&ignored);
+    }
     let monitor = win::monitor::Monitor::start()?;
+    let hud = win::overlay::OverlayHud::start(&a.ptt_hotkey, a.mode.as_str());
+    let hud_ui = hud.handle();
+    let hud_stop = hud.handle();
+    let hud_level = hud.handle();
+    let ink_overlay = win::ink::InkOverlay::start();
+    let ink_handle = ink_overlay.handle();
+    let speaker = if a.live && a.live_speak {
+        Some(win::speaker::Speaker::start())
+    } else {
+        None
+    };
+    let voice_source: Option<runner::VoiceSource> = if a.voice {
+        let cap_mode = if a.live {
+            win::voice::CaptureMode::LiveStream
+        } else if a.hands_free {
+            win::voice::CaptureMode::HandsFree
+        } else {
+            win::voice::CaptureMode::Ptt
+        };
+        let level_cb: win::voice::MicLevelCallback = std::sync::Arc::new(move |lvl| {
+            hud_level.set_mic_level(lvl);
+        });
+        let ptt = win::voice::PttCapture::start_with_level(&a.ptt_hotkey, cap_mode, Some(level_cb))?;
+        Some(Box::new(move || ptt.drain()))
+    } else {
+        None
+    };
+    let audio_out = speaker.map(|sp| -> freefall_client_core::session::AudioOutHandler {
+        Box::new(move |pcm| sp.play(pcm))
+    });
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
+        // Clicking the HUD's Stop button also triggers a clean Esc-twice stop.
+        user_events: Box::new(move || {
+            let mut evs = monitor.drain();
+            if hud_stop.take_stop_clicked() {
+                evs.extend(hooks::hooks_lost(0.0));
+            }
+            evs
+        }),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         window_changed: None,
+        // Topmost Win32 popup with 10s countdown (fail-closed on timeout).
+        confirm_handler: Some(Box::new(|summary, secs| {
+            win::confirm_dialog::ask_confirmation(summary, secs)
+        })),
+        voice_source,
+        ui: Some(Box::new(move |upd| hud_ui.update(upd))),
+        audio_out,
+        ink: Some(Box::new(move |d| ink_handle.apply(d))),
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    let res = runner::run_with_output(CLIENT_NAME, a, backends, hooks, output);
+    drop(ink_overlay);
+    drop(hud);
+    res
 }
 
 #[cfg(not(windows))]
@@ -172,6 +235,11 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         window_changed: None,
+        confirm_handler: None,
+        voice_source: None,
+        ui: None,
+        audio_out: None,
+        ink: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

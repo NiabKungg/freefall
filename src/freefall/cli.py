@@ -134,6 +134,7 @@ def _key_vendor(spec: str) -> str | None:
         "vllm",
         "openai-compatible",
         "whisper-local",
+        "hex",
         "chatgpt",
         "codex",
         "parakeet",
@@ -1207,6 +1208,7 @@ async def _run_async(args, cfg: Config) -> int:
             confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
             fast_path=cfg.risk_fast_path,
             profile=cfg.gate_profile,
+            windows_drive_trust_return=cfg.windows_drive_trust_return,
         )
 
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
@@ -2168,7 +2170,7 @@ def serve_notes(cfg: Config) -> list[str]:
         where = "from Freefall.app (Keychain)" if src in supplied else "from this environment"
         notes.append(f"model {cfg.provider} uses {src}, {where}")
     from .audio.languages import language_name
-    from .audio.local_speech import LOCAL_VENDOR
+    from .audio.local_speech import HEX_VENDOR, LOCAL_VENDOR
 
     if split_spec(cfg.stt)[0] == LOCAL_VENDOR:
         from .audio.stt import LocalURLError, loopback_url, safe_url, setting_detail
@@ -2181,6 +2183,8 @@ def serve_notes(cfg: Config) -> list[str]:
         except LocalURLError as exc:
             reason = setting_detail(str(exc), cfg.base_url_unchecked(LOCAL_VENDOR))
             notes.append(f"speech-to-text {cfg.stt} is refused: {reason}")
+    elif split_spec(cfg.stt)[0] == HEX_VENDOR:
+        notes.append(f"speech-to-text {cfg.stt} via local Hex CLI: audio stays on {THIS_COMPUTER}")
     if report := _voice_language_report(cfg):
         description, advice = report
         notes.append(f"{description} {advice}" if advice else f"{cfg.stt} is selected. {description}")

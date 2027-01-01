@@ -121,7 +121,7 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now):
+def stale(cmd, frame, latest, now, *, max_age_s: float = 1.5):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
@@ -135,7 +135,12 @@ def stale(cmd, frame, latest, now):
         return True
     if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
         return True
-    if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
+    # Scrolling or moving the pointer over an animating surface (e.g. a playing
+    # YouTube video) does not invalidate the scroll/move target as long as the
+    # screen geometry and display stayed the same.
+    if cmd.verb in ("scroll", "move"):
+        return False
+    if now - frame.t <= max_age_s or frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -178,6 +183,7 @@ class WireGate(SafetyGate):
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
             profile=getattr(cfg, "gate_profile", "main"),
+            windows_drive_trust_return=getattr(cfg, "windows_drive_trust_return", False),
         )
 
         self.held = session.held
@@ -480,7 +486,8 @@ class WireSink(Executor):
             # Drive was turned off (or went away) during a task on a Drive
             # ask's yes: nothing is sent, and the task ends (mode_unavailable).
             return ExecResult(cmd, error="mode_unavailable: Drive is no longer allowed")
-        if stale(cmd, frame, latest, s.clock.now()):
+        max_age_s = 4.5 if (mode == "drive" and resolve_platform(s.platform) == "windows") else 1.5
+        if stale(cmd, frame, latest, s.clock.now(), max_age_s=max_age_s):
             return ExecResult(cmd, error="stale_target")
         if self.keys_elsewhere is not None and await self.keys_elsewhere(cmd):
             # Drive: another app is in front of the one this task types into
@@ -698,6 +705,8 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "wait_timeout": "the waited text did not appear in time. Look at the new screenshot and continue with the next "
+    "step instead of stopping.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {
@@ -879,7 +888,7 @@ def as_sent(cmd, front=None):
 # task there stopped "open VS Code" and the like on the first wrong name. It
 # gets one recovery turn, for the app's right name only: never a web search, a
 # link or a download instead (SessionBrain.refuses_link_after_not_found).
-DRIVE_RECOVERABLE = frozenset({"open_not_found"})
+DRIVE_RECOVERABLE = frozenset({"open_not_found", "wait_timeout", "element_no_press"})
 
 # Background, a step only Drive can do (drive.request, capability drive.ask):
 # what the client refused, as the reason the ask gives. A system shortcut
@@ -1986,7 +1995,15 @@ class SessionBrain(Brain):
                     timing.extra.get("stop_reason") or refusal_reason(cmd, error, timing.extra.get("deny_reason"))
                 )
         elif cmd.verb in ("note", "task"):
+            if cmd.verb == "note":
+                note_text = str(cmd.args.get("text") or "").strip()
+                if note_text:
+                    await s.emit("computer.label.updated", label="Thinking", detail=note_text)
             await s.publish_tasks()
+        elif cmd.verb == "done":
+            done_text = str(cmd.args.get("text") or "").strip()
+            if done_text:
+                await s.emit("computer.label.updated", label="Done", detail=done_text)
         elif cmd.verb in MUTATING:
             if self._turn_no >= 1:
                 self._ended_unrefused()

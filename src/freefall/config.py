@@ -31,6 +31,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    "groq": ["GROQ_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
     # local Ollama runs without one; public #1276, #1283). Only Ollama's own
     # variable: a key meant for another OpenAI-compatible server never goes
@@ -55,6 +56,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
     "openai-compatible": "http://localhost:8000/v1",
+    "groq": "https://api.groq.com/openai/v1",
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
     "whisper-local": "http://127.0.0.1:8178/v1",
@@ -198,6 +200,8 @@ _CWD_CONFIG_REFUSED = frozenset(
         # "floor" drops every ask but sends, deletes, purchases, payments
         # and credentials.
         "gate_profile",
+        "windows_drive_trust_return",
+        "verify_done",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -209,6 +213,12 @@ _CWD_CONFIG_REFUSED = frozenset(
         "escalate_model",
         "planner_tools",
         "stt",
+        "stt_fallback",
+        "stt_prompt",
+        "stt_refine",
+        "stt_refine_model",
+        "stt_barge_in",
+        "stt_confirm",
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
@@ -379,6 +389,13 @@ class Config:
     # Deny rules, system and permission refusals and every focus guard stay.
     # A config file in the working directory cannot set it.
     gate_profile: str = "main"
+    # On Windows full-screen Drive mode (where no per-app element table is sent),
+    # skip the blind unknown-focus Return confirmation because WinInput enforces
+    # real foreground password and Terminal/PowerShell guards directly.
+    windows_drive_trust_return: bool = False
+    # Verify task completion with a screenshot-capable decider before marking
+    # done. Set false when using the offline `local` decider for minimum latency.
+    verify_done: bool = True
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a
@@ -407,9 +424,25 @@ class Config:
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    # Optional fallback STT used automatically when the primary STT fails or
+    # times out (for example "groq:whisper-large-v3-turbo" behind "whisper-local").
+    stt_fallback: str = ""
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
+    # Optional Whisper initial prompt (vocabulary / bilingual hint sent to
+    # OpenAI, Groq, and whisper-local to improve Thai+English code-switching).
+    stt_prompt: str = ""
+    # Stage-2 LLM transcript post-correction (fixes Thai/English phonetic
+    # misrecognitions and app names using `stt_refine_model` or `provider`).
+    stt_refine: bool = False
+    # Optional model spec for Stage-2 STT refinement; empty reuses `provider`.
+    stt_refine_model: str = ""
+    # Barge-in: when a new spoken voice command arrives while a task is already
+    # running, immediately stop the active task and pivot to the new request.
+    stt_barge_in: bool = False
+    # Ask the user to confirm each voice transcript before executing it.
+    stt_confirm: bool = False
     partial_every_s: float = 1.0
     # Start transcribing in the pause before push to talk is released (or the
     # VAD closes an utterance), so the transcript is ready sooner

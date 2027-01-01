@@ -73,11 +73,13 @@ OFFLINE_STT = frozenset({"fake", "off"})
 def stt_is_local(spec: str, cfg: Config) -> bool:
     """True when speech-to-text `spec` keeps the voice on this computer."""
     from ..audio import local_speech
+    from ..audio.local_speech import HEX_VENDOR
     from ..audio.stt import LOCAL_VENDOR
 
     vendor, _ = split_spec(spec)
-    if vendor in OFFLINE_STT or vendor == LOCAL_VENDOR or local_speech.is_local(spec):
-        # whisper-local only ever talks to a loopback server (stt.loopback_url).
+    if vendor in OFFLINE_STT or vendor in {LOCAL_VENDOR, HEX_VENDOR} or local_speech.is_local(spec):
+        # whisper-local only ever talks to a loopback server (stt.loopback_url),
+        # and hex runs strictly on-device via the local Hex CLI.
         return True
     return vendor == "openai-compatible" and _loopback_server(cfg, vendor)
 

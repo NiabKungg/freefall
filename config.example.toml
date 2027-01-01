@@ -1,0 +1,42 @@
+# Freefall Windows Drive + Thai/English Voice Configuration Example
+# Copy this file to: %USERPROFILE%\.config\freefall\config.toml
+#
+# SECURITY: NEVER put API keys in this file!
+# Set API keys as environment variables instead (or via Freefall Settings UI):
+#   setx GEMINI_API_KEY "your-gemini-key"
+#   setx GROQ_API_KEY "your-groq-key"
+#   setx OPENAI_COMPATIBLE_API_KEY "your-key"
+
+# Planner: "gemini:auto" enables 10-model Gemini Free Tier Auto-Fallback
+# (gemini-3.8-flash -> 3.7 -> 3.6 -> 3.5 -> 3-flash-preview -> 3.5-lite ->
+#  3.1-lite -> 2.5-lite -> gemma-4-31b-it -> gemma-4-26b-a4b-it)
+provider = "gemini:auto"
+decider = "local"
+verify_done = false
+drive_allowed = true
+confirmations = false
+gate_profile = "floor"
+windows_drive_trust_return = true
+reasoning_effort = "none"
+
+# Speech-to-text & Stage-2 AI Refine
+# Local GPU option (Hex CLI): "hex:qwen3_asr_1_7b"
+# Cloud options: "groq:whisper-large-v3-turbo", "gemini:gemini-3.5-flash-lite"
+stt = "hex:qwen3_asr_1_7b"
+stt_fallback = "groq:whisper-large-v3-turbo, groq:whisper-large-v3"
+stt_language = "th"
+stt_prompt = "คำสั่งภาษาไทยผสมชื่อแอปและศัพท์อังกฤษ: เปิด Notepad, เปิด Brave, เปิด Microsoft Edge, เปิด LINE, เปิด Discord, เปิด VS Code, เปิด Terminal, เปิด PowerShell, เปิด Calculator, เปิด Explorer, สลับแท็บ, เลื่อนลง, พิมพ์, คลิก, Git, Python, Rust, YouTube"
+stt_refine = true
+stt_refine_model = "groq:qwen/qwen3.8-27b"
+stt_barge_in = true
+stt_confirm = false
+stt_early = "off"
+live_provider = "gemini-live:gemini-live-1"
+
+# Session Logging
+log_sessions = true
+
+[base_urls]
+openai-compatible = "https://opencode.ai/zen/go/v1"
+whisper-local = "http://127.0.0.1:8178/v1"
+groq = "https://api.groq.com/openai/v1"

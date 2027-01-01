@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface};
 
-use super::{monitor, probe};
+use super::{confirm_dialog, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::layout::{self, FrameLayouts};
@@ -71,6 +71,147 @@ pub struct WinInput {
     /// Full-screen Drive: the windows on screen when each mapped frame went
     /// out (`Input::frame_sent`, `Input::check_frame`).
     frame_layouts: FrameLayouts,
+    /// Terminal/PowerShell HWNDs explicitly confirmed by the user for typing
+    /// in this session (first-type safety guard).
+    confirmed_terminals: std::collections::HashSet<isize>,
+}
+
+/// Whether `image_path` belongs to a Windows terminal or shell host that
+/// should require explicit confirmation before Drive mode types into it.
+pub(crate) fn is_terminal_image(image_path: &str) -> bool {
+    let exe = image_path
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "windowsterminal.exe"
+            | "wt.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "conhost.exe"
+            | "mintty.exe"
+            | "git-bash.exe"
+            | "alacritty.exe"
+            | "wezterm-gui.exe"
+    )
+}
+
+fn events_type_keys(events: &[PlannedEvent]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. }))
+}
+
+fn find_start_menu_shortcut(query_lower: &str) -> Option<String> {
+    let needle = query_lower.trim().strip_prefix("the ").unwrap_or(query_lower.trim());
+    if needle.is_empty() {
+        return None;
+    }
+    let mut roots = Vec::new();
+    if let Some(d) = std::env::var_os("APPDATA") {
+        roots.push(std::path::PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(d) = std::env::var_os("ProgramData") {
+        roots.push(std::path::PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    let mut best: Option<(u8, String)> = None;
+    fn walk(dir: &std::path::Path, depth: u8, needle: &str, best: &mut Option<(u8, String)>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, depth - 1, needle, best);
+                continue;
+            }
+            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if stem.contains("uninstall") {
+                continue;
+            }
+            let rank = if stem == needle {
+                0
+            } else if stem.starts_with(needle) {
+                1
+            } else if stem.contains(needle) {
+                2
+            } else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                *best = Some((rank, p.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    for root in &roots {
+        walk(root, 3, needle, &mut best);
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Look up a Microsoft Store / WinUI / Start app (e.g. PowerToys, Spotify,
+/// WhatsApp) via `Get-StartApps` so `explorer.exe shell:AppsFolder\<AppID>` can launch it.
+fn find_start_app_id(query_lower: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let needle = query_lower.trim().strip_prefix("the ").unwrap_or(query_lower.trim());
+    if needle.is_empty() || needle.len() > 80 || needle.contains('\'') || needle.contains('"') {
+        return None;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = format!(
+        "$q = '{needle}'; \
+         $apps = Get-StartApps | Where-Object {{ $_.Name -and $_.Name.ToLower().Contains($q) }}; \
+         $best = $apps | Sort-Object {{ if ($_.Name.ToLower() -eq $q) {{ 0 }} elseif ($_.Name.ToLower().StartsWith($q)) {{ 1 }} else {{ 2 }} }} | Select-Object -First 1; \
+         if ($best) {{ Write-Output $best.AppID }}"
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+#[cfg(test)]
+mod terminal_guard_tests {
+    use super::is_terminal_image;
+
+    #[test]
+    fn recognizes_windows_terminals_and_ignores_other_apps() {
+        for p in [
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(is_terminal_image(p), "expected terminal match for {p}");
+        }
+        for p in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+        ] {
+            assert!(!is_terminal_image(p), "unexpected terminal match for {p}");
+        }
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -886,11 +1027,44 @@ impl WinInput {
         if !keys::only_pauses(events) {
             self.start_key_at = None;
         }
-        // SAFETY: GetAsyncKeyState only reads key state.
-        keys::modifier_guard(
-            &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
-            &keys::held_vks(&self.held),
-        )?;
+        // If the user just released their PTT modifier (e.g. Alt) right as
+        // Freefall starts acting, wait briefly (up to 450 ms) for it to clear
+        // instead of immediately aborting the task.
+        let held_vks = keys::held_vks(&self.held);
+        let mod_wait = Instant::now();
+        loop {
+            // SAFETY: GetAsyncKeyState only reads key state.
+            match keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &held_vks) {
+                Ok(()) => break,
+                Err(_) if mod_wait.elapsed() < Duration::from_millis(450) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // First-type guard for unconfirmed Terminal / PowerShell windows.
+        if events_type_keys(events) {
+            // SAFETY: GetForegroundWindow is a plain read.
+            let front = unsafe { GetForegroundWindow() };
+            let key = front.0 as isize;
+            if key != 0
+                && !self.confirmed_terminals.contains(&key)
+                && let Some(path) = probe::image_path(probe::pid_of(front))
+                && is_terminal_image(&path)
+            {
+                let exe = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                let title = probe::title(key);
+                let prompt = if title.is_empty() {
+                    format!("Allow Drive mode to type into terminal ({exe}) for this session?")
+                } else {
+                    format!("Allow Drive mode to type into terminal ({exe} - \"{title}\") for this session?")
+                };
+                if !confirm_dialog::ask_confirmation(&prompt, 10) {
+                    return Err("terminal typing cancelled by user".into());
+                }
+                self.confirmed_terminals.insert(key);
+            }
+        }
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
@@ -998,6 +1172,160 @@ impl Input for WinInput {
 
     fn frame_sent(&mut self, seq: u32, oldest_kept: u32) {
         self.frame_layouts.sent(seq, oldest_kept, layout_now());
+    }
+
+    fn is_foreground_password(&mut self) -> bool {
+        // Check Win32 focus control for ES_PASSWORD first.
+        let front = unsafe { GetForegroundWindow() };
+        if !front.0.is_null() {
+            let tid = unsafe { GetWindowThreadProcessId(front, None) };
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetGUIThreadInfo(tid, &mut info) }.is_ok()
+                && !info.hwndFocus.0.is_null()
+                && is_password_style(info.hwndFocus)
+            {
+                return true;
+            }
+        }
+        // Check UI Automation focused element IsPassword property.
+        if let Some(uia) = self.uia()
+            && let Ok(el) = unsafe { uia.GetFocusedElement() }
+            && unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn open_app(&mut self, name: &str) -> Result<&'static str, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("open: empty target".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let mut cmd = if lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("ms-settings:")
+        {
+            let mut c = std::process::Command::new("explorer.exe");
+            c.arg(trimmed);
+            c
+        } else {
+            let resolved: Option<(String, Vec<String>)> = match lower.as_str() {
+                "notepad" | "notepad.exe" => Some(("notepad.exe".into(), vec![])),
+                "calculator" | "calc" | "calc.exe" | "calculatorapp" => Some(("calc.exe".into(), vec![])),
+                "explorer" | "file explorer" | "files" => Some(("explorer.exe".into(), vec![])),
+                "settings" | "windows settings" | "systemsettings" => {
+                    Some(("explorer.exe".into(), vec!["ms-settings:".into()]))
+                }
+                "paint" | "mspaint" => Some(("mspaint.exe".into(), vec![])),
+                "vscode" | "vs code" | "visual studio code" | "code" => {
+                    let local_code = std::env::var_os("LOCALAPPDATA")
+                        .map(|d| std::path::PathBuf::from(d).join(r"Programs\Microsoft VS Code\Code.exe"))
+                        .filter(|p| p.is_file());
+                    if let Some(p) = local_code {
+                        Some((p.to_string_lossy().into_owned(), vec![]))
+                    } else {
+                        Some(("code.cmd".into(), vec![]))
+                    }
+                }
+                "chrome" | "google chrome" => {
+                    let p = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+                    if std::path::Path::new(p).is_file() {
+                        Some((p.into(), vec![]))
+                    } else {
+                        Some(("chrome.exe".into(), vec![]))
+                    }
+                }
+                "brave" | "brave browser" => {
+                    let p = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+                    if std::path::Path::new(p).is_file() {
+                        Some((p.into(), vec![]))
+                    } else {
+                        Some(("brave.exe".into(), vec![]))
+                    }
+                }
+                "edge" | "microsoft edge" | "msedge" => Some(("msedge.exe".into(), vec![])),
+                "terminal" | "windows terminal" | "wt" => Some(("wt.exe".into(), vec![])),
+                "powershell" => Some(("powershell.exe".into(), vec![])),
+                "line" => {
+                    let p = std::env::var_os("LOCALAPPDATA")
+                        .map(|d| std::path::PathBuf::from(d).join(r"LINE\bin\LineLauncher.exe"))
+                        .filter(|p| p.is_file());
+                    if let Some(p) = p {
+                        Some((p.to_string_lossy().into_owned(), vec![]))
+                    } else {
+                        find_start_menu_shortcut("line").map(|lnk| ("explorer.exe".into(), vec![lnk]))
+                    }
+                }
+                "powertoys" | "microsoft powertoys" => {
+                    let candidates = [
+                        std::env::var_os("LOCALAPPDATA")
+                            .map(|d| std::path::PathBuf::from(d).join(r"PowerToys\PowerToys.exe")),
+                        Some(std::path::PathBuf::from(r"C:\Program Files\PowerToys\PowerToys.exe")),
+                    ];
+                    candidates
+                        .into_iter()
+                        .flatten()
+                        .find(|p| p.is_file())
+                        .map(|p| (p.to_string_lossy().into_owned(), vec![]))
+                        .or_else(|| find_start_menu_shortcut("powertoys").map(|lnk| ("explorer.exe".into(), vec![lnk])))
+                }
+                "downloads" | "documents" | "desktop" => {
+                    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+                    let folder = home.map(|h| {
+                        let sub = match lower.as_str() {
+                            "downloads" => "Downloads",
+                            "documents" => "Documents",
+                            _ => "Desktop",
+                        };
+                        h.join(sub).to_string_lossy().into_owned()
+                    });
+                    folder.map(|f| ("explorer.exe".into(), vec![f]))
+                }
+                _ => {
+                    let path = std::path::Path::new(trimmed);
+                    if path.is_dir() {
+                        Some(("explorer.exe".into(), vec![trimmed.into()]))
+                    } else if let Some(lnk) = find_start_menu_shortcut(&lower) {
+                        Some(("explorer.exe".into(), vec![lnk]))
+                    } else if let Some(app_id) = find_start_app_id(&lower) {
+                        Some(("explorer.exe".into(), vec![format!("shell:AppsFolder\\{app_id}")]))
+                    } else if trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    {
+                        Some((trimmed.into(), vec![]))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some((prog, args)) = resolved else {
+                return Err(format!("open_not_found: {trimmed:?}"));
+            };
+            let mut c = std::process::Command::new(prog);
+            c.args(args);
+            c
+        };
+        let prev_fg = unsafe { GetForegroundWindow() };
+        super::spawn_alone(&mut cmd).map_err(|e| format!("open_not_found: {trimmed:?} ({e})"))?;
+        // Wait until the newly launched window comes to the foreground (up to 1.5s)
+        // plus a brief paint settle so Windows 11 apps like Notepad finish rendering
+        // before the next screenshot or typing step runs.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1_500) {
+            std::thread::sleep(Duration::from_millis(50));
+            let cur_fg = unsafe { GetForegroundWindow() };
+            if cur_fg != prev_fg && !cur_fg.0.is_null() {
+                std::thread::sleep(Duration::from_millis(200));
+                break;
+            }
+        }
+        Ok("win32-open")
     }
 
     fn check_frame(&mut self, seq: u32, events: &[PlannedEvent]) -> Result<(), String> {

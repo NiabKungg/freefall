@@ -193,18 +193,19 @@ def is_local(spec: str) -> bool:
     return spec in MODELS
 
 
-# The loopback Whisper server's vendor name (stt.LocalWhisper).
+# The loopback Whisper server's vendor name (stt.LocalWhisper) and local Hex GPU CLI.
 LOCAL_VENDOR = "whisper-local"
+HEX_VENDOR = "hex"
 
 
 def voice_stays_local(config) -> bool:
-    """True when speech-to-text is the loopback Whisper server or a speech
-    model the brain runs itself ("Voice stays on this Mac"). Live mode, which
+    """True when speech-to-text is the loopback Whisper server, local Hex CLI,
+    or a speech model the brain runs itself ("Voice stays on this Mac"). Live mode, which
     streams the mic to its model, is refused then. Here, not in stt, so the
     brain can say it in session.created before the speech clients load."""
     from ..config import split_spec
 
-    return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
+    return split_spec(config.stt)[0] in {LOCAL_VENDOR, HEX_VENDOR} or is_local(config.stt)
 
 
 def models_root() -> Path:

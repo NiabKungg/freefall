@@ -25,7 +25,18 @@ use crate::hooks::{self, Pumped};
 // are gone. A delayed worker must never deliver input to a replacement.
 static OWNER: Mutex<Weak<()>> = Mutex::new(Weak::new());
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+static IGNORED_VKS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+fn is_ignored_vk(vk: u32) -> bool {
+    if vk == 0x1B {
+        return false; // Esc twice is NEVER ignored
+    }
+    IGNORED_VKS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|list| list.contains(&vk))
+}
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -77,7 +88,9 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        if !is_ignored_vk(k.vkCode) {
+            forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        }
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -105,6 +118,16 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// Ignore the user's PTT hotkey virtual keys (e.g. Alt or F9) so pressing
+    /// PTT to speak while Freefall is running never triggers a takeover interrupt.
+    /// Escape (0x1B) is always excluded and can never be ignored.
+    pub fn set_ignored_vks(vks: &[u32]) {
+        let cell = IGNORED_VKS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut g) = cell.lock() {
+            *g = vks.iter().copied().filter(|&vk| vk != 0x1B).collect();
+        }
+    }
+
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
         let owner = Arc::new(());
@@ -231,6 +254,7 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         clear_sink();
+        Monitor::set_ignored_vks(&[]);
         hooks::shutdown_monitor(self.handle.take(), &self.stopping, &ACTIVE_LOST, || {
             (self.post_quit)(self.thread)
         });

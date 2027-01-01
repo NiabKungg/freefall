@@ -91,6 +91,9 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Interactive confirmation callback (`summary`, `timeout_secs` -> approved).
+pub type ConfirmHandler = Box<dyn FnMut(&str, u64) -> bool>;
+
 /// Names the planner and users give the apps the real set shares, by the
 /// process name a session binds (`--private`): the planner writes
 /// `open "Calculator"` for the `CalculatorApp` it sees. Only decides whether
@@ -240,6 +243,12 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Plays incoming PCM16 24 kHz mono agent voice audio (`MediaKind::VoiceOut`).
+pub type AudioOutHandler = Box<dyn FnMut(&[u8])>;
+
+/// Renders incoming on-screen drawing commands (`ink.draw`).
+pub type InkHandler = Box<dyn FnMut(&InkDraw)>;
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -248,6 +257,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
@@ -271,6 +281,11 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Interactive confirmation UI for `ConfirmPolicy::Ask`.
+    confirm_handler: Option<ConfirmHandler>,
+    /// Short grace window after closing a confirmation popup so residual mouse
+    /// motion from clicking Allow does not trigger a false user takeover.
+    confirm_grace_until: Option<Instant>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -299,6 +314,12 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Full-screen Drive mode: last non-password-manager foreground window read via UIA.
+    last_drive_fg: Option<(TargetBinding, String)>,
+    /// Optional speaker playback callback for incoming `MediaKind::VoiceOut` audio.
+    audio_out_handler: Option<AudioOutHandler>,
+    /// Optional click-through overlay callback for incoming `ink.draw` events.
+    ink_handler: Option<InkHandler>,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -320,6 +341,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             last_keep: None,
             guard,
@@ -333,6 +355,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_handler: None,
+            confirm_grace_until: None,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -346,6 +370,9 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            last_drive_fg: None,
+            audio_out_handler: None,
+            ink_handler: None,
         }
     }
 
@@ -375,7 +402,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
-        if self.cfg.mode == Mode::Background {
+        if matches!(self.cfg.mode, Mode::Background | Mode::Drive) {
             self.background_actions = self.background_actions.saturating_add(1);
         }
     }
@@ -407,8 +434,12 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || self.cfg.mode == Mode::Drive {
+            capabilities.push(CAPABILITIES[1].to_string()); // element tables for Private or full-screen Drive
+        }
+        if self.ink_handler.is_some() && self.cfg.mode == Mode::Guide {
+            capabilities.push("draw".into());
+            capabilities.push("draw.visible".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -486,6 +517,65 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub fn set_confirm_handler(&mut self, handler: ConfirmHandler) {
+        self.confirm_handler = Some(handler);
+    }
+
+    pub fn set_audio_out_handler(&mut self, handler: AudioOutHandler) {
+        self.audio_out_handler = Some(handler);
+    }
+
+    pub fn set_ink_handler(&mut self, handler: InkHandler) {
+        self.ink_handler = Some(handler);
+    }
+
+    /// Sync session memory text so the brain retains follow-up task history.
+    pub fn send_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
+    }
+
+    /// Start brain Live Mode (full-duplex realtime audio + screen streaming).
+    pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let mut payload = json!({ "speak": speak });
+        if let Some(p) = provider
+            && !p.trim().is_empty()
+        {
+            payload["provider"] = json!(p.trim());
+        }
+        self.send(ev::LIVE_START, &payload)
+    }
+
+    /// Stop brain Live Mode.
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Enable Drive mode consent after the user accepted it, and notify the brain.
+    pub fn grant_drive_consent(&mut self) -> Result<(), String> {
+        self.cfg.drive_consent = true;
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
+    }
+
+    /// Stream a PCM16 24 kHz mono audio chunk to the brain (`MediaKind::AudioIn`).
+    pub fn send_audio_chunk(&mut self, pcm16_24k_mono: &[u8]) -> Result<(), String> {
+        if pcm16_24k_mono.is_empty() {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t.send_binary(media::encode(
+            MediaKind::AudioIn,
+            self.now(),
+            self.audio_seq,
+            pcm16_24k_mono,
+        ))
+    }
+
+    /// Signal end of push-to-talk audio so the brain finalizes STT and plans.
+    pub fn send_audio_end(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -573,12 +663,30 @@ impl<T: Transport> Client<T> {
             self.b.input.frame_sent(seq, oldest);
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, None, seq, plan.region, size)?;
+        } else if self.cfg.mode == Mode::Drive
+            && let Some((fg_target, app_name)) = self.b.ax.foreground_target()
+        {
+            let changed = self.last_drive_fg.as_ref().map(|(_, n)| n.as_str()) != Some(app_name.as_str());
+            self.last_drive_fg = Some((fg_target, app_name.clone()));
+            if changed {
+                let held = self.b.input.held();
+                let _ = self.send_state(held, Point { x: 0.0, y: 0.0 }, None);
+            }
+            // Best-effort UIA table for the active foreground app in full-screen Drive mode.
+            let _ = self.send_table(fg_target, Some(app_name), seq, plan.region, size);
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        app: Option<String>,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+    ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
@@ -593,7 +701,7 @@ impl<T: Transport> Client<T> {
                     table,
                     frame_seq: seq,
                     frame: size,
-                    app: None,
+                    app,
                     covered: None,
                     elements: None,
                     truncated: None,
@@ -617,7 +725,7 @@ impl<T: Transport> Client<T> {
                 table,
                 frame_seq: seq,
                 frame: size,
-                app: None,
+                app,
                 covered: None,
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
@@ -642,7 +750,14 @@ impl<T: Transport> Client<T> {
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes)
+                    && let Some(play) = self.audio_out_handler.as_mut()
+                {
+                    play(payload);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -673,7 +788,37 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else {
+                    match self.cfg.confirm {
+                        ConfirmPolicy::Deny => false,
+                        ConfirmPolicy::Approve => true,
+                        ConfirmPolicy::Ask => {
+                            // Release any held keys/buttons before showing a confirmation UI.
+                            self.release_input();
+                            let secs = if r.countdown_s.is_finite() && r.countdown_s > 0.0 {
+                                r.countdown_s.round().clamp(1.0, 10.0) as u64
+                            } else {
+                                10
+                            };
+                            let answer = match self.confirm_handler.as_mut() {
+                                Some(ask) => ask(&r.summary, secs),
+                                None => false,
+                            };
+                            // Drain user clicks/keys spent answering the confirmation popup and
+                            // grant a brief grace window against residual mouse movement.
+                            if let Some(m) = self.monitor.as_mut() {
+                                let _ = m();
+                            }
+                            self.arbiter.clear_moves();
+                            if answer {
+                                self.confirm_grace_until = Some(Instant::now() + Duration::from_millis(450));
+                            }
+                            answer
+                        }
+                    }
+                };
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -714,7 +859,15 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::InkDraw(d) => {
+                if let Some(draw) = self.ink_handler.as_mut() {
+                    draw(d);
+                }
+            }
+            BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -799,7 +952,11 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            let res = self.open(target);
+            if res.is_ok() {
+                self.record_action();
+            }
+            return res;
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -921,6 +1078,9 @@ impl<T: Transport> Client<T> {
             return true;
         }
         let Some(target) = self.binding() else {
+            if self.cfg.mode == Mode::Drive {
+                return self.b.input.is_foreground_password();
+            }
             return true;
         };
         let (clicked, m) = match self.clicked {
@@ -996,7 +1156,7 @@ impl<T: Transport> Client<T> {
     /// start when it was not), so that answers `already-open` instead
     /// of a refusal the planner kept working around. Anything else: the
     /// clients have no launcher, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         if let CaptureScope::Private {
             name: target, binding, ..
         } = &self.cfg.scope
@@ -1026,11 +1186,22 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        if self.cfg.mode == Mode::Drive {
+            let via = self.b.input.open_app(name)?;
+            return Ok(json!({ "via": via }));
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let target = self
+            .binding()
+            .or_else(|| {
+                (self.cfg.mode == Mode::Drive)
+                    .then(|| self.last_drive_fg.as_ref().map(|(t, _)| *t))
+                    .flatten()
+            })
+            .ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1120,7 +1291,35 @@ impl<T: Transport> Client<T> {
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = match self.b.ax.act(target, &current, &action) {
+            Ok(v) => v,
+            Err(e)
+                if self.cfg.mode == Mode::Drive
+                    && matches!(action, AxAction::Press)
+                    && !secure
+                    && e.contains("element has no press action") =>
+            {
+                // Drive mode fallback: click the center of non-invokable UIA elements
+                // (containers, text labels, custom browser controls) instead of failing.
+                let cx = current.x + (current.w / 2);
+                let cy = current.y + (current.h / 2);
+                let events = plan::plan(
+                    &Line::Click {
+                        x: cx,
+                        y: cy,
+                        button: lines::Button::Left,
+                        count: 1,
+                    },
+                    &m,
+                )?;
+                let click_via = self.post(&c.cmd_id, &events, None)?;
+                self.clicked = Some(((cx, cy), m));
+                self.secure_focus = false;
+                self.record_action();
+                return Ok(json!({ "via": click_via, "element": read_back, "fallback": "click-center" }));
+            }
+            Err(e) => return Err(e),
+        };
         // Only an action that actually focuses an element moves keyboard focus.
         // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
         // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
@@ -1144,7 +1343,8 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        let in_grace = self.confirm_grace_until.is_some_and(|t| Instant::now() < t);
+        let interrupts = !in_grace && !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
@@ -1184,9 +1384,14 @@ impl<T: Transport> Client<T> {
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
+        let frontmost_app = privacy::frontmost_for_wire(frontmost, &self.cfg.scope).or_else(|| {
+            (self.cfg.mode == Mode::Drive && self.binding().is_none())
+                .then(|| self.last_drive_fg.as_ref().map(|(_, name)| name.clone()))
+                .flatten()
+        });
         let state = ClientState {
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app,
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),

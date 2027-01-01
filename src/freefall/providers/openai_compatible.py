@@ -124,6 +124,12 @@ class OpenAICompatibleProvider:
         h = {"content-type": "application/json"}
         if self._key:
             h["authorization"] = f"Bearer {self._key}"
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        if host == "opencode.ai" or host.endswith(".opencode.ai"):
+            # OpenCode Go requires a distinct client User-Agent and one stable
+            # x-opencode-session ID per conversation (opencode.ai/docs/console/go).
+            h["user-agent"] = "freefall/0.6.0"
+            h["x-opencode-session"] = f"ses_{self.prompt_cache_key}"
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -132,6 +138,8 @@ class OpenAICompatibleProvider:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
+            if self.reasoning_effort == "none" and "deepseek" in self.model.lower():
+                p["thinking"] = {"type": "disabled"}
         return p
 
     async def stream(

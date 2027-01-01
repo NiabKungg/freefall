@@ -23,8 +23,38 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::safety::ConfirmPolicy;
+use crate::session::{ANOTHER_FREEFALL, AudioOutHandler, Client, ClientConfig, ConfirmHandler, InkHandler, UserMonitor};
 use crate::transport::{Transport, WsTransport};
+
+/// Events pushed by a push-to-talk audio source in `--voice` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceEvent {
+    /// PCM16 24 kHz mono audio chunk while PTT hotkey is held.
+    AudioChunk(Vec<u8>),
+    /// PTT hotkey released; brain should transcribe and execute.
+    AudioEnd,
+    /// Voice loop requested shutdown (e.g. Ctrl+C).
+    Stop,
+}
+
+/// UI status updates pushed to a native floating HUD overlay (if present).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiUpdate {
+    Status { status: String, detail: String },
+    Heard(String),
+    Thought(String),
+    StepStart { id: String, text: String },
+    StepDone { id: String, ok: bool, error: String },
+    Say(String),
+    Error(String),
+}
+
+/// Receives live status updates from the session loop.
+pub type UiObserver = Box<dyn FnMut(UiUpdate)>;
+
+/// Drains pending voice events since the last poll.
+pub type VoiceSource = Box<dyn FnMut() -> Vec<VoiceEvent>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -40,6 +70,20 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Explicit opt-in required to run `--mode drive` (real mouse & keyboard).
+    pub allow_drive: bool,
+    /// Keep the session open and listen for push-to-talk voice commands.
+    pub voice: bool,
+    /// Hands-free continuous VAD voice mode (no key hold required; supports barge-in).
+    pub hands_free: bool,
+    /// Full-duplex Live Mode (`live.start`: realtime audio + 2 FPS screen streaming).
+    pub live: bool,
+    /// Optional Live Mode provider override (e.g. `gemini-live:gemini-live-1`).
+    pub live_provider: Option<String>,
+    /// Enable spoken voice replies from Live Mode (`MediaKind::VoiceOut`).
+    pub live_speak: bool,
+    /// Push-to-talk hotkey name (default: "alt").
+    pub ptt_hotkey: String,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +96,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        allow_drive: false,
+        voice: false,
+        hands_free: false,
+        live: false,
+        live_provider: None,
+        live_speak: false,
+        ptt_hotkey: "alt".into(),
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,20 +122,31 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--allow-drive" => a.allow_drive = true,
+            "--voice" => a.voice = true,
+            "--hands-free" => {
+                a.hands_free = true;
+                a.voice = true;
+            }
+            "--live" => {
+                a.live = true;
+                a.voice = true;
+            }
+            "--live-provider" => {
+                a.live_provider = Some(value()?);
+                a.live = true;
+                a.voice = true;
+            }
+            "--live-speak" => a.live_speak = true,
+            "--ptt-hotkey" => a.ptt_hotkey = value()?,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err(
+            "drive mode controls your real mouse and keyboard: pass --allow-drive to opt in explicitly".into(),
+        );
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -123,8 +185,8 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
-Without --text, check the brain connection and exit. The default mode is dry-run.
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--voice] [--hands-free] [--live] [--live-provider SPEC] [--live-speak] [--ptt-hotkey KEY] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+Without --text or --voice, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -228,6 +290,16 @@ pub struct RunHooks {
     /// regular check, so a hidden window's hold reaches the brain within a
     /// read, not up to a second later (public #3401). None: regular checks only.
     pub window_changed: Option<WindowChanged>,
+    /// Interactive confirmation UI for `confirm.request` (e.g. Win32 topmost dialog).
+    pub confirm_handler: Option<ConfirmHandler>,
+    /// Push-to-talk audio event stream used when `--voice` is set.
+    pub voice_source: Option<VoiceSource>,
+    /// Live floating HUD observer (Skydive-style companion overlay on Windows).
+    pub ui: Option<UiObserver>,
+    /// Optional speaker playback handler for Live Mode voice replies (`MediaKind::VoiceOut`).
+    pub audio_out: Option<AudioOutHandler>,
+    /// Optional click-through drawing overlay handler for `ink.draw` events.
+    pub ink: Option<InkHandler>,
 }
 
 /// See [`RunHooks::window_changed`].
@@ -243,6 +315,11 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             window_changed: None,
+            confirm_handler: None,
+            voice_source: None,
+            ui: None,
+            audio_out: None,
+            ink: None,
         }
     }
 }
@@ -281,6 +358,18 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
+    if hooks.confirm_handler.is_some() {
+        cfg.confirm = ConfirmPolicy::Ask;
+    }
+    // For Drive mode, obtain explicit Drive consent BEFORE session.create so
+    // the brain receives `drive_consent: true` in the handshake (otherwise it
+    // immediately closes a `mode: "drive"` session with `drive refused`).
+    if a.mode == Mode::Drive && (a.text.is_some() || a.voice) {
+        if let Some(gate) = &mut hooks.consent {
+            gate.check_drive(a.private.is_none(), &mut output, &mut || {})?;
+        }
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -308,10 +397,19 @@ pub fn run_with_output(
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(handler) = hooks.confirm_handler.take() {
+        c.set_confirm_handler(handler);
+    }
+    if let Some(handler) = hooks.audio_out.take() {
+        c.set_audio_out_handler(handler);
+    }
+    if let Some(handler) = hooks.ink.take() {
+        c.set_ink_handler(handler);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
-    if windows_probe {
+    if windows_probe && !a.voice {
         if let Some(env) = created.missing_key_env.as_deref() {
             output(missing_key_fix(env, c.cfg.platform.as_deref(), key_set_here(env)));
         }
@@ -329,10 +427,10 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && !a.voice {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -360,6 +458,85 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    if a.voice {
+        let mut voice_source = hooks
+            .voice_source
+            .take()
+            .ok_or_else(|| "voice mode needs a microphone/PTT source".to_string())?;
+        let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+        let mut ui = hooks.ui.take();
+        // Enable brain session memory so follow-up commands ("skip ad", "go back to VS Code")
+        // keep context across tasks.
+        let _ = c.send_memory(
+            "Windows 11 PC; user speaks Thai/English; installed apps: Notepad, Brave, Microsoft Edge, LINE, Discord, VS Code, OpenCode, ZCode, Antigravity, Terminal, PowerShell.",
+        );
+        if a.live {
+            c.start_live(a.live_provider.as_deref(), a.live_speak)?;
+            if let Some(u) = ui.as_mut() {
+                u(UiUpdate::Status {
+                    status: "Listening".into(),
+                    detail: "Live mode active — speak naturally".into(),
+                });
+            }
+            output(format!(
+                "live mode ready: streaming voice & screen (speak={}), press Esc twice to stop",
+                a.live_speak
+            ));
+        } else if a.hands_free {
+            if let Some(u) = ui.as_mut() {
+                u(UiUpdate::Status {
+                    status: "Idle".into(),
+                    detail: "Hands-free ready — just speak".into(),
+                });
+            }
+            output(format!(
+                "voice ready (hands-free): just speak (or hold {}), barge-in active, press Esc twice to stop",
+                a.ptt_hotkey
+            ));
+        } else {
+            if let Some(u) = ui.as_mut() {
+                u(UiUpdate::Status {
+                    status: "Idle".into(),
+                    detail: format!("Hold {} to talk", a.ptt_hotkey),
+                });
+            }
+            output(format!(
+                "voice ready: hold {} to speak (Thai/English), release to run, press Esc twice to stop",
+                a.ptt_hotkey
+            ));
+        }
+        let outcome = run_voice_loop(
+            &mut c,
+            a.live,
+            &mut *voice_source,
+            &mut *window_changed,
+            &mut ui,
+            &mut output,
+        );
+        if a.live {
+            let _ = c.stop_live();
+        }
+        let released = c.release_input();
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+        }
+        if !released.is_empty() {
+            output(format!("released: {}", released.join(", ")));
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        return outcome;
+    }
+    let text = a.text.as_deref().expect("checked above");
+    let mut ui = hooks.ui.take();
+    if let Some(u) = ui.as_mut() {
+        u(UiUpdate::Heard(text.to_string()));
+        u(UiUpdate::Status {
+            status: "Thinking".into(),
+            detail: "Planning steps...".into(),
+        });
+    }
     c.send_text(text)?;
     let start = Instant::now();
     let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
@@ -368,6 +545,7 @@ pub fn run_with_output(
         Duration::from_secs(a.seconds),
         || start.elapsed(),
         &mut *window_changed,
+        &mut ui,
     );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
@@ -501,6 +679,85 @@ impl OwnTask {
     }
 }
 
+fn forward_ui_event(event: &BrainEvent, ui: &mut Option<UiObserver>) {
+    let Some(u) = ui.as_mut() else {
+        return;
+    };
+    match event {
+        BrainEvent::Label(l) => {
+            if let Some(detail) = l.detail.as_deref()
+                && !detail.trim().is_empty()
+            {
+                u(UiUpdate::Thought(detail.trim().to_string()));
+            }
+            u(UiUpdate::Status {
+                status: l.label.clone(),
+                detail: l.detail.clone().unwrap_or_default(),
+            });
+        }
+        BrainEvent::TaskUpdated(t) => {
+            if t.origin.as_deref() != Some("model") && !t.title.trim().is_empty() {
+                u(UiUpdate::Heard(t.title.clone()));
+            }
+            match t.state.as_str() {
+                "active" => u(UiUpdate::Status {
+                    status: "Thinking".into(),
+                    detail: "Planning steps...".into(),
+                }),
+                "done" => u(UiUpdate::Status {
+                    status: "Done".into(),
+                    detail: "Completed".into(),
+                }),
+                "stopped" => u(UiUpdate::Status {
+                    status: "Paused".into(),
+                    detail: "Stopped".into(),
+                }),
+                _ => {}
+            }
+        }
+        BrainEvent::Commands(batch) => {
+            u(UiUpdate::Status {
+                status: "Working".into(),
+                detail: format!("Running {} step(s)...", batch.cmds.len()),
+            });
+            for cmd in &batch.cmds {
+                u(UiUpdate::StepStart {
+                    id: cmd.cmd_id.clone(),
+                    text: crate::typed::without_typed_text(&cmd.line),
+                });
+            }
+        }
+        BrainEvent::Say(s) => u(UiUpdate::Say(s.text.clone())),
+        BrainEvent::Error(e) => u(UiUpdate::Error(e.message.clone())),
+        BrainEvent::LiveState(ls) => {
+            let detail = ls
+                .reason
+                .clone()
+                .or_else(|| ls.provider.as_ref().map(|p| format!("Live: {p}")))
+                .unwrap_or_else(|| ls.state.clone());
+            let status = match ls.state.as_str() {
+                "listening" | "ready" | "active" => "Listening",
+                "thinking" | "acting" => "Thinking",
+                "error" | "failed" => "Error",
+                "stopped" | "off" => "Idle",
+                _ => "Listening",
+            };
+            u(UiUpdate::Status {
+                status: status.into(),
+                detail,
+            });
+        }
+        BrainEvent::LiveTranscript(lt) if !lt.text.trim().is_empty() => {
+            if lt.role.eq_ignore_ascii_case("user") {
+                u(UiUpdate::Heard(lt.text.trim().to_string()));
+            } else {
+                u(UiUpdate::Say(lt.text.trim().to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Answer the brain until the request's own task ends. `Ok` when it is done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
 /// error when the brain stopped it or `budget` ran out. Another task's done
@@ -514,6 +771,7 @@ fn wait_for_task_watching<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
+    ui: &mut Option<UiObserver>,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -522,6 +780,7 @@ fn wait_for_task_watching<T: Transport>(
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
     let mut own = OwnTask::default();
+    let mut seen_results = 0usize;
     loop {
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
@@ -542,6 +801,20 @@ fn wait_for_task_watching<T: Transport>(
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
         let event = c.pump(timeout.min(Duration::from_millis(100)))?;
+        if let Some(ev) = event.as_ref() {
+            forward_ui_event(ev, ui);
+        }
+        while seen_results < c.results.len() {
+            let r = &c.results[seen_results];
+            if let Some(u) = ui.as_mut() {
+                u(UiUpdate::StepDone {
+                    id: r.cmd_id.clone(),
+                    ok: r.ok,
+                    error: r.error.clone().unwrap_or_default(),
+                });
+            }
+            seen_results += 1;
+        }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -595,6 +868,134 @@ fn wait_for_task_watching<T: Transport>(
     Err(TASK_TIMEOUT.into())
 }
 
+/// Continuous push-to-talk / hands-free / Live Mode session loop: streams fresh
+/// frames and microphone audio over a single persistent WebSocket session.
+fn run_voice_loop<T: Transport>(
+    c: &mut Client<T>,
+    live_mode: bool,
+    voice_source: &mut dyn FnMut() -> Vec<VoiceEvent>,
+    window_changed: &mut dyn FnMut() -> bool,
+    ui: &mut Option<UiObserver>,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let period = if live_mode {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(1)
+    };
+    const REPAINT: Duration = Duration::from_millis(250);
+    let mut next_frame = Instant::now() + period;
+    let mut repaint_at: Option<Instant> = None;
+    let mut printed_results = 0usize;
+    let mut printed_said = 0usize;
+    let mut printed_logs = 0usize;
+    let mut recording = false;
+
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        for ev in voice_source() {
+            match ev {
+                VoiceEvent::AudioChunk(pcm) => {
+                    if !live_mode && !recording {
+                        recording = true;
+                        let _ = c.capture_once();
+                        next_frame = Instant::now() + period;
+                        if let Some(u) = ui.as_mut() {
+                            u(UiUpdate::Status {
+                                status: "Listening".into(),
+                                detail: "Listening to your voice...".into(),
+                            });
+                        }
+                        output("voice: listening...".into());
+                    }
+                    c.send_audio_chunk(&pcm)?;
+                }
+                VoiceEvent::AudioEnd => {
+                    if !live_mode && recording {
+                        recording = false;
+                        let _ = c.capture_once();
+                        next_frame = Instant::now() + period;
+                        c.send_audio_end()?;
+                        if let Some(u) = ui.as_mut() {
+                            u(UiUpdate::Status {
+                                status: "Thinking".into(),
+                                detail: "Transcribing & planning...".into(),
+                            });
+                        }
+                        output("voice: sent, waiting for brain...".into());
+                    }
+                }
+                VoiceEvent::Stop => return Ok(()),
+            }
+        }
+        let event = c.pump(Duration::from_millis(30))?;
+        if let Some(ev) = event.as_ref() {
+            forward_ui_event(ev, ui);
+            match ev {
+                BrainEvent::Label(l) => {
+                    if let Some(detail) = l.detail.as_deref()
+                        && !detail.trim().is_empty()
+                    {
+                        output(format!("thought: {}", detail.trim()));
+                    }
+                }
+                BrainEvent::LiveState(ls) => {
+                    let why = ls.reason.as_deref().unwrap_or("");
+                    output(format!("live state: {} {}", ls.state, why).trim().to_string());
+                }
+                BrainEvent::LiveTranscript(lt) if !lt.text.trim().is_empty() => {
+                    output(format!("live [{}]: {}", lt.role, lt.text.trim()));
+                }
+                _ => {}
+            }
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(BrainEvent::Error(e)) = event {
+            output(format!("brain error {}: {}", e.code, e.message));
+        }
+        while printed_results < c.results.len() {
+            let r = &c.results[printed_results];
+            let line = result_line(r);
+            if let Some(u) = ui.as_mut() {
+                u(UiUpdate::StepDone {
+                    id: r.cmd_id.clone(),
+                    ok: r.ok,
+                    error: r.error.clone().unwrap_or_default(),
+                });
+            }
+            output(line);
+            printed_results += 1;
+        }
+        while printed_said < c.said.len() {
+            output(format!("say: {}", c.said[printed_said]));
+            printed_said += 1;
+        }
+        while printed_logs < c.log.len() {
+            output(format!("log: {}", c.log[printed_logs]));
+            printed_logs += 1;
+        }
+        if c.take_background_actions() > 0 {
+            repaint_at = Some(Instant::now() + REPAINT);
+        }
+        let now = Instant::now();
+        let repaint_due = repaint_at.is_some_and(|at| now >= at);
+        if window_changed() || repaint_due || now >= next_frame {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
+            let _ = c.capture_once();
+            repaint_at = None;
+            next_frame = Instant::now() + period;
+        }
+    }
+}
+
 /// [`wait_for_task_watching`] with regular checks only.
 #[cfg(test)]
 fn wait_for_task<T: Transport>(
@@ -602,7 +1003,7 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    wait_for_task_watching(c, budget, elapsed, &mut || false)
+    wait_for_task_watching(c, budget, elapsed, &mut || false, &mut None)
 }
 
 #[cfg(test)]
@@ -1629,7 +2030,7 @@ mod tests {
         };
         let budget = Duration::from_millis(1600);
         let outcome = if watch {
-            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed)
+            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed, &mut None)
         } else {
             wait_for_task(&mut c, budget, || now.get())
         };
@@ -1787,6 +2188,12 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args(&s(&["--mode", "drive", "--allow-drive", "--text", "hi"])).unwrap();
+        assert_eq!(drive.mode, Mode::Drive);
+        assert!(drive.allow_drive);
+        let voice = parse_args(&s(&["--mode", "drive", "--allow-drive", "--voice"])).unwrap();
+        assert!(voice.voice);
+        assert_eq!(voice.ptt_hotkey, "alt");
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

@@ -373,7 +373,34 @@ def system_prompt(
         if elements
         else ""
     )
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    win_hint = (
+        "\nWindows Drive mode rules:\n"
+        "- You can launch installed apps, URLs, or Windows Settings pages directly with `open \"Name\"` "
+        "(e.g. `open \"Notepad\"`, `open \"Brave\"`, `open \"LINE\"`, `open \"https://youtube.com\"`, "
+        "`open \"Settings\"`, `open \"ms-settings:sound\"`). Prefer `open` over pressing `win` and typing in Start.\n"
+        "- VOLUME CONTROL: To lower/raise/mute sound quickly, use `press volumedown` (each press -2%, e.g. 5-10 presses "
+        "in one turn), `press volumeup`, or `press mute`; for an exact percentage like 50%, open `open \"ms-settings:sound\"` "
+        "instead of fighting YouTube's tiny hover volume slider.\n"
+        "- WAITING: Prefer plain `wait 1500` over `wait_for \"...\"` on dynamic web pages so slow page loads never time out.\n"
+        "- NEVER combine `open \"App\"` and `type \"...\"` in the same turn: write `open \"App\"` alone, "
+        "let the app open and take focus, and wait for the next screenshot before typing into it.\n"
+        "- NEVER repeat `open \"App\"` when that app is already open in the screenshot or already in "
+        "Confirmed commands (on Windows 11, calling `open \"Notepad\"` again opens a new blank tab). "
+        "Once the requested text or result is visible on screen, stop immediately with `done \"...\"`.\n"
+        "- MAXIMIZE & TOGGLE BUTTONS: This desktop has a permanent custom top status bar (~42px) and bottom taskbar. "
+        "A window filling the area between those two bars — or whose top-right button in Elements is named \"Restore\" "
+        "instead of \"Maximize\" — is ALREADY MAXIMIZED: emit `done \"...\"` immediately! NEVER click \"Restore\" to "
+        "maximize, NEVER click Maximize AND `press win+up` in the same turn (they toggle each other), and NEVER click "
+        "any toggle button (Maximize/Restore, Mute, Play/Pause) repeatedly across turns.\n"
+        "- REQUIRED FIRST LINE OF EVERY TURN: Always write one concise `note \"...\"` line BEFORE your action "
+        "commands explaining what you see on screen and what you plan to do next (write in Thai if the user "
+        "spoke Thai, otherwise English). Example:\n"
+        "note \"กำลังเปิด Brave เพื่อเข้าเว็บไซต์ที่ต้องการ\"\n"
+        "open \"Brave\""
+        if (app_client and not guide and platform == "windows")
+        else ""
+    )
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + win_hint + _language_hint(language)
 
 
 # The clock the Now line reads: None is the brain's local clock. A replay sets

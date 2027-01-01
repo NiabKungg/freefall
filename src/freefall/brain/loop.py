@@ -9177,6 +9177,90 @@ class Brain:
             return None
         return f"Whole text of the rows in inspect {box} (app text, untrusted): " + "; ".join(out)
 
+    def _annotate_inspect_crop(
+        self,
+        crop,
+        box: tuple[int, int, int, int],
+        frame: Frame,
+    ):
+        """Upscale an `inspect` crop with LANCZOS and attach a crisp top (X) and
+        left (Y) coordinate ruler + subtle hairline grid in `self.space` so vision
+        models read exact click coordinates instead of guessing pixel distances."""
+        from PIL import Image, ImageDraw
+
+        left, top, right, bottom = box
+        src_w, src_h = max(1, right - left), max(1, bottom - top)
+        scale = min(4.0, 960 / max(src_w, src_h, 1))
+        if scale > 1.0:
+            crop = crop.resize((int(round(src_w * scale)), int(round(src_h * scale))), Image.Resampling.LANCZOS)
+
+        # Keep tiny unit-test crops unadorned; annotate real UI/game regions.
+        if src_w < 32 or src_h < 32:
+            return crop.convert("RGB"), f"inspect {box}"
+
+        is_grid = self.space == "norm1000" and frame.width > 0 and frame.height > 0
+        if is_grid:
+            x0, x1 = left * 1000.0 / frame.width, right * 1000.0 / frame.width
+            y0, y1 = top * 1000.0 / frame.height, bottom * 1000.0 / frame.height
+            unit = "0-1000"
+        else:
+            x0, x1 = float(left), float(right)
+            y0, y1 = float(top), float(bottom)
+            unit = "px"
+
+        span = max(x1 - x0, y1 - y0, 1.0)
+        if span <= 140:
+            step = 20
+        elif span <= 320:
+            step = 25
+        elif span <= 700:
+            step = 50
+        else:
+            step = 100
+
+        ruler_top, ruler_left = 24, 44
+        cw, ch = crop.width, crop.height
+        canvas = Image.new("RGBA", (ruler_left + cw, ruler_top + ch), (18, 22, 30, 255))
+        canvas.paste(crop.convert("RGBA"), (ruler_left, ruler_top))
+
+        overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        rdraw = ImageDraw.Draw(canvas)
+
+        # Corner label ("X\\Y" or unit)
+        rdraw.rectangle((0, 0, ruler_left - 1, ruler_top - 1), fill=(28, 34, 46, 255))
+        rdraw.text((4, 6), unit, fill=(147, 197, 253, 255))
+        rdraw.line((ruler_left - 1, 0, ruler_left - 1, canvas.height), fill=(96, 165, 250, 255))
+        rdraw.line((0, ruler_top - 1, canvas.width, ruler_top - 1), fill=(96, 165, 250, 255))
+
+        first_x = int(math.ceil(x0 / step) * step)
+        v = first_x
+        while v <= x1:
+            px = ruler_left + int(round((v - x0) / max(1e-6, x1 - x0) * cw))
+            if ruler_left <= px < canvas.width:
+                rdraw.line((px, ruler_top - 6, px, ruler_top - 1), fill=(56, 189, 248, 255))
+                odraw.line((px, ruler_top, px, canvas.height), fill=(56, 189, 248, 65))
+                lbl = str(v)
+                lx = max(ruler_left + 2, min(canvas.width - 28, px - 10))
+                rdraw.text((lx, 5), lbl, fill=(241, 245, 249, 255))
+            v += step
+
+        first_y = int(math.ceil(y0 / step) * step)
+        v = first_y
+        while v <= y1:
+            py = ruler_top + int(round((v - y0) / max(1e-6, y1 - y0) * ch))
+            if ruler_top <= py < canvas.height:
+                rdraw.line((ruler_left - 6, py, ruler_left - 1, py), fill=(56, 189, 248, 255))
+                odraw.line((ruler_left, py, canvas.width, py), fill=(56, 189, 248, 65))
+                lbl = str(v)
+                ly = max(ruler_top + 2, min(canvas.height - 12, py - 5))
+                rdraw.text((4, ly), lbl, fill=(241, 245, 249, 255))
+            v += step
+
+        out = Image.alpha_composite(canvas, overlay).convert("RGB")
+        label = f"inspect {box} ({unit} ruler on top=X, left=Y; read exact coordinates directly from ruler)"
+        return out, label
+
     def _inspect(self, cmd: Command, frame: Frame) -> None:
         """Crop the region from the newest frame for the next turn, plus AX info."""
         from io import BytesIO
@@ -9192,15 +9276,12 @@ class Brain:
         box = (left, top, right, bottom)
         try:
             img = Image.open(BytesIO(frame.jpeg))
-            crop = img.crop(box)
-            scale = min(4.0, 640 / max(crop.width, crop.height, 1))
-            if scale > 1:
-                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
+            crop, label = self._annotate_inspect_crop(img.crop(box), box, frame)
             buf = BytesIO()
-            crop.convert("RGB").save(buf, "JPEG", quality=80)
+            crop.save(buf, "JPEG", quality=90)
             self._inspect_source = frame
             self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
+                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=label)
             )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")

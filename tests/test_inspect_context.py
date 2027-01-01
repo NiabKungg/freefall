@@ -107,3 +107,21 @@ def test_unreadable_reply_retries_with_zooms_only_on_the_same_frame(change_on_ca
         assert retried == original
         assert context.count("Image 3 shows inspect (96, 64, 128, 96)") == 1
         assert context.count("Image 4 shows inspect (4, 5, 14, 13)") == 1
+
+
+@pytest.mark.parametrize("space,expected_unit", [("pixels", "px"), ("norm1000", "0-1000")])
+def test_inspect_adds_coordinate_ruler_on_real_sized_crops(space, expected_unit):
+    from io import BytesIO
+    from PIL import Image
+    from test_brain import make
+
+    brain, _, _, _ = make(['say "ok"\n'], coordinate_space=space)
+    buf = BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 120, 40)).save(buf, "JPEG", quality=85)
+    f = Frame(buf.getvalue(), 1920, 1080, 1.0)
+    crop = Image.new("RGB", (540, 420), (50, 140, 50))
+    annotated, label = brain._annotate_inspect_crop(crop, (680, 410, 1220, 830), f)
+    assert f"inspect (680, 410, 1220, 830) ({expected_unit} ruler on top=X, left=Y" in label
+    # Upscaled to 960px wide + 44px left ruler, and 24px top ruler.
+    assert annotated.width == 960 + 44
+    assert annotated.height > 700 + 24

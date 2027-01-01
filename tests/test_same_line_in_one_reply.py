@@ -120,3 +120,26 @@ def test_a_scroll_that_moves_nothing_is_capped_too():
     _each_action_takes(brain, 0.15)
     result = asyncio.run(brain.run("scroll to the end"))
     assert sum(e.kind == "scroll" for e in backend.posted) == SAME_LINE_LIMIT, result
+
+
+def test_duplicate_right_clicks_in_same_turn_run_only_once():
+    """Minesweeper regression: 6 identical right-clicks in one reply must not
+    toggle a flag on/off repeatedly; only the first executes."""
+    brain, provider, backend, _ = _live(["click 1088 494 right\n" * 6, "click 200 200 left\n"], max_turns=2)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("flag the mine"))
+    # Turn 1 ran 1 right-click (5 skipped) + Turn 2 ran 1 left-click = 2 total clicks.
+    assert _clicks(backend) == 2, result
+    assert sum(1 for t in result.timings if t.extra.get("repeat_skipped")) == 5
+    told = provider.calls[1]["messages"][1].content
+    assert "Skipped duplicate click 1088 494 right" in told
+
+
+def test_same_click_spam_across_turns_stops_even_when_game_clock_moves_screen():
+    """Minesweeper regression: repeating 6 identical clicks turn after turn
+    must still trip the repeat guard even when a game timer ticks every turn."""
+    brain, provider, backend, _ = _live(["click 1088 494 left\n" * 6], max_turns=6)
+    _each_action_takes(brain, 0.05, screen_moves=True)
+    result = asyncio.run(brain.run("play minesweeper"))
+    assert result.status == "stuck" and result.turns == 3, result
+    assert _clicks(backend) == 12, result

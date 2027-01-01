@@ -8012,6 +8012,33 @@ class Brain:
             return
         if (
             not self._releasing
+            and cmd.verb == "click"
+            and cmd.args.get("button") == "right"
+            and not self.cfg.guide
+            and not self.cfg.dry_run
+            and cmd.as_written in self._turn_actions[:-1]
+        ):
+            # Repeating an identical right-click on the same pixel in one reply
+            # only toggles a flag or context menu on and off (e.g. Minesweeper).
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "duplicate right-click in same turn"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            self._turn_not_run.add(self._line_key(cmd))
+            self._note_element(cmd, "skipped: duplicate right-click on the same coordinate in this turn")
+            self.feedback.append(
+                f"Skipped duplicate {cmd.as_written} in the same turn: right-clicking the same point "
+                "more than once toggles flags/menus off. Click each distinct coordinate once."
+            )
+            self.print(f"  SKIPPED {cmd.raw}: duplicate right-click in same turn")
+            self._log("repeat_skipped", line=cmd.raw, reason="duplicate_right_click")
+            self._finish_timing(timing)
+            return
+        if (
+            not self._releasing
             and cmd.verb in MUTATING
             and not self.cfg.guide
             and not self.cfg.dry_run
@@ -11690,8 +11717,19 @@ class Brain:
             and end_window == self._prev_end_window
             and self._same_text_typed()
         )
+        spam_same_click = (
+            len(acts) >= 3
+            and len(set(acts)) == 1
+            and acts[0].startswith("click ")
+        )
         counted = acts == self._prev_actions and (
-            not moved or (self._prev_done and done) or drawn_only or self._retyped or launched or resent
+            not moved
+            or (self._prev_done and done)
+            or drawn_only
+            or self._retyped
+            or launched
+            or resent
+            or spam_same_click
         )
         if counted:
             self._repeat_streak += 1
@@ -11717,6 +11755,12 @@ class Brain:
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
+            )
+        elif spam_same_click:
+            self.feedback.append(
+                f"You repeated {acts[0]} {len(acts)} times in one turn. Never repeat the exact same click "
+                "coordinate multiple times in one turn unless clicking a stepper button; choose distinct X Y "
+                "coordinates for different tiles or controls."
             )
         return False
 

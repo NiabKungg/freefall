@@ -233,6 +233,13 @@ def save_configs(brain_updates: dict[str, Any], launcher_updates: dict[str, Any]
     for k in bool_keys:
         if k in brain_updates:
             cur[k] = bool(brain_updates[k])
+    if "max_turns" in brain_updates:
+        try:
+            mt = int(brain_updates["max_turns"])
+            if 0 <= mt <= 200:
+                cur["max_turns"] = mt
+        except (TypeError, ValueError):
+            pass
 
     base_urls = dict(cur.get("base_urls") or {})
     base_urls.setdefault("openai-compatible", "https://opencode.ai/zen/go/v1")
@@ -251,6 +258,7 @@ def save_configs(brain_updates: dict[str, Any], launcher_updates: dict[str, Any]
         f"gate_profile = {_toml_str(cur.get('gate_profile', 'floor'))}",
         f"windows_drive_trust_return = {_toml_bool(bool(cur.get('windows_drive_trust_return', True)))}",
         f"reasoning_effort = {_toml_str(cur.get('reasoning_effort', 'none'))}",
+        f"max_turns = {int(cur.get('max_turns', 25))}",
         "",
         "# Speech-to-text & Stage-2 AI Refine",
         f"stt = {_toml_str(cur.get('stt', 'hex:qwen3_asr_1_7b'))}",
@@ -540,6 +548,7 @@ def build_state_payload() -> dict[str, Any]:
             "gate_profile": raw.get("gate_profile", "floor"),
             "windows_drive_trust_return": bool(raw.get("windows_drive_trust_return", True)),
             "reasoning_effort": raw.get("reasoning_effort", "none"),
+            "max_turns": int(raw.get("max_turns", 25)),
             "stt": raw.get("stt", "hex:qwen3_asr_1_7b"),
             "stt_fallback": raw.get("stt_fallback", "groq:whisper-large-v3-turbo, groq:whisper-large-v3"),
             "stt_language": raw.get("stt_language", "th"),
@@ -1093,35 +1102,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label for="reasoningEffort">ระดับการคิดของโมเดล (Reasoning Effort)</label>
           <select id="reasoningEffort">
             <option value="none">none (ปิด Thinking เพื่อความเร็วสูงสุด)</option>
-            <option value="low">low</option>
+            <option value="low">low (แนะนำสำหรับงานซับซ้อน/เกมตรรกะ)</option>
             <option value="medium">medium</option>
           </select>
         </div>
       </div>
       <div class="grid-2">
         <div class="field">
-          <label for="plannerModelSelect">โมเดลหลัก (Planner Model)</label>
-          <select id="plannerModelSelect" onchange="onPlannerSelectChange()">
-            <option value="gemini:auto">⚡ Gemini Free Auto-Fallback (แนะนำ • เริ่ม 3.8-flash → ครบ 10 ตัว)</option>
-            <option value="gemini:gemini-3.8-flash">Gemini #1: gemini-3.8-flash (เก่งสุด • สำรองต่อ #2–#10)</option>
-            <option value="gemini:gemini-3.7-flash">Gemini #2: gemini-3.7-flash (สำรองต่อ #3–#10)</option>
-            <option value="gemini:gemini-3.6-flash">Gemini #3: gemini-3.6-flash (เสถียร • สำรองต่อ #4–#10)</option>
-            <option value="gemini:gemini-3.5-flash">Gemini #4: gemini-3.5-flash (สำรองต่อ #5–#10)</option>
-            <option value="gemini:gemini-3-flash-preview">Gemini #5: gemini-3-flash-preview (สำรองต่อ #6–#10)</option>
-            <option value="gemini:gemini-3.5-flash-lite">Gemini #6: gemini-3.5-flash-lite (เร็ว • สำรองต่อ #7–#10)</option>
-            <option value="gemini:gemini-3.1-flash-lite">Gemini #7: gemini-3.1-flash-lite (สำรองต่อ #8–#10)</option>
-            <option value="gemini:gemini-2.5-flash-lite">Gemini #8: gemini-2.5-flash-lite (สำรองต่อ #9–#10)</option>
-            <option value="gemini:gemma-4-31b-it">Gemma #9: gemma-4-31b-it (สำรองต่อ #10)</option>
-            <option value="gemini:gemma-4-26b-a4b-it">Gemma #10: gemma-4-26b-a4b-it (ตัวสำรองสุดท้าย)</option>
-            <option value="openai-compatible:deepseek-v4.1-flash">OpenCode Go: deepseek-v4.1-flash</option>
-            <option value="__custom__">กำหนดเอง (Custom provider:model)...</option>
+          <label for="maxTurns">จำนวนรอบสูงสุดต่อคำสั่ง (Max Turns)</label>
+          <select id="maxTurns">
+            <option value="10">10 เทิร์น (งานสั้นทั่วไป)</option>
+            <option value="25">25 เทิร์น (แนะนำ • งานหลายขั้นตอน)</option>
+            <option value="40">40 เทิร์น (งานยาว / เล่นเกม)</option>
+            <option value="60">60 เทิร์น (ยาวมาก)</option>
           </select>
-          <input id="plannerModelCustom" type="text" placeholder="เช่น openrouter:google/gemini-3.6-flash" style="margin-top:8px;display:none;" />
         </div>
         <div class="field">
           <label for="liveProvider">โมเดล Live Mode (Realtime)</label>
           <input id="liveProvider" type="text" placeholder="gemini-live:gemini-live-1" />
         </div>
+      </div>
+      <div class="field">
+        <label for="plannerModelSelect">โมเดลหลัก (Planner Model)</label>
+        <select id="plannerModelSelect" onchange="onPlannerSelectChange()">
+          <option value="gemini:auto">⚡ Gemini Free Auto-Fallback (แนะนำ • เริ่ม 3.8-flash → ครบ 10 ตัว)</option>
+          <option value="gemini:gemini-3.8-flash">Gemini #1: gemini-3.8-flash (เก่งสุด • สำรองต่อ #2–#10)</option>
+          <option value="gemini:gemini-3.7-flash">Gemini #2: gemini-3.7-flash (สำรองต่อ #3–#10)</option>
+          <option value="gemini:gemini-3.6-flash">Gemini #3: gemini-3.6-flash (เสถียร • สำรองต่อ #4–#10)</option>
+          <option value="gemini:gemini-3.5-flash">Gemini #4: gemini-3.5-flash (สำรองต่อ #5–#10)</option>
+          <option value="gemini:gemini-3-flash-preview">Gemini #5: gemini-3-flash-preview (สำรองต่อ #6–#10)</option>
+          <option value="gemini:gemini-3.5-flash-lite">Gemini #6: gemini-3.5-flash-lite (เร็ว • สำรองต่อ #7–#10)</option>
+          <option value="gemini:gemini-3.1-flash-lite">Gemini #7: gemini-3.1-flash-lite (สำรองต่อ #8–#10)</option>
+          <option value="gemini:gemini-2.5-flash-lite">Gemini #8: gemini-2.5-flash-lite (สำรองต่อ #9–#10)</option>
+          <option value="gemini:gemma-4-31b-it">Gemma #9: gemma-4-31b-it (สำรองต่อ #10)</option>
+          <option value="gemini:gemma-4-26b-a4b-it">Gemma #10: gemma-4-26b-a4b-it (ตัวสำรองสุดท้าย)</option>
+          <option value="openai-compatible:deepseek-v4.1-flash">OpenCode Go: deepseek-v4.1-flash</option>
+          <option value="__custom__">กำหนดเอง (Custom provider:model)...</option>
+        </select>
+        <input id="plannerModelCustom" type="text" placeholder="เช่น openrouter:google/gemini-3.6-flash" style="margin-top:8px;display:none;" />
       </div>
       <div class="toggle-row">
         <div>
@@ -1429,6 +1447,7 @@ async function loadState() {
 
   setSelectOrAdd(document.getElementById("execMode"), l.mode || "drive");
   setSelectOrAdd(document.getElementById("reasoningEffort"), b.reasoning_effort || "none");
+  setSelectOrAdd(document.getElementById("maxTurns"), String(b.max_turns || 25));
   setPlannerModelUI(b.provider || "gemini:auto");
   document.getElementById("liveProvider").value = l.live_provider || b.live_provider || "gemini-live:gemini-live-1";
   document.getElementById("liveSpeak").checked = !!l.live_speak;
@@ -1467,6 +1486,7 @@ async function saveAll(andRestart) {
     brain: {
       provider: getPlannerModelUI(),
       reasoning_effort: document.getElementById("reasoningEffort").value,
+      max_turns: parseInt(document.getElementById("maxTurns").value, 10) || 25,
       gate_profile: document.getElementById("gateProfile").value,
       confirmations: document.getElementById("confirmations").checked,
       stt: document.getElementById("sttPrimary").value,

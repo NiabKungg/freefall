@@ -18,6 +18,7 @@ confirmations = false
 gate_profile = "floor"
 windows_drive_trust_return = true
 reasoning_effort = "none"
+max_turns = 25
 
 # Speech-to-text & Stage-2 AI Refine
 # Local GPU option (Hex CLI): "hex:qwen3_asr_1_7b"
